@@ -1,0 +1,529 @@
+import AdmZip from 'adm-zip';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { getStudentRawDir } from './store.js';
+import type { StudentSubmission } from './types.js';
+
+// Case 1: 9-digit student ID with NO student name, e.g. 692115042_109858_6785138_Tutorial1.zip
+const CANVAS_NO_NAME_REGEX =
+  /^(?<studentId>\d{9})(?<late>_LATE)?_(?<subId>\d+)_(?<fileId>\d+)_(?<actualName>.+)$/;
+
+// Case 2: 9-digit student ID directly followed by student name, e.g. 692115041sukonpatpaowan_119470_6779_Main.java
+const CANVAS_FILE_REGEX =
+  /^(?<studentId>\d{9})(?<studentName>[^_]+)(?<late>_LATE)?_(?<subId>\d+)_(?<fileId>\d+)_(?<actualName>.+)$/;
+
+// Case 3: 9-digit student ID separated by underscore from student name, e.g. 692115041_Somchai_119470_6779_Main.java
+const CANVAS_UNDERSCORE_ID_REGEX =
+  /^(?<studentId>\d{9})_(?<studentName>[^_]+?)(?<late>_LATE)?_(?<subId>\d+)_(?<fileId>\d+)_(?<actualName>.+)$/;
+
+// Fallback 1: variable-length numeric student ID + name
+const CANVAS_LEGACY_NUMERIC_REGEX =
+  /^(?<studentId>\d+)(?<studentName>[^_\d][^_]*)(?<late>_LATE)?_(?<subId>\d+)_(?<fileId>\d+)_(?<actualName>.+)$/;
+
+// Fallback 2: arbitrary Canvas key (e.g. non-numeric username or numeric ID with underscore)
+const CANVAS_KEY_REGEX =
+  /^(?<studentKey>.+?)(?<late>_LATE)?_(?<subId>\d+)_(?<fileId>\d+)_(?<actualName>.+)$/;
+
+const IGNORED_SEGMENTS = new Set([
+  '__macosx',
+  '.idea',
+  '.vscode',
+  '.git',
+  'bin',
+  'target',
+  'build',
+]);
+
+const IGNORED_FILENAMES = new Set(['.ds_store', 'thumbs.db']);
+const IGNORED_EXTENSIONS = new Set(['.class', '.jar']);
+
+const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+
+export interface ParsedCanvasEntry {
+  studentId: string;
+  studentName: string;
+  isCanvasLate: boolean;
+  actualName: string;
+}
+
+export interface IngestResult {
+  students: Record<string, StudentSubmission>;
+  unparsedFiles: string[];
+}
+
+export interface UploadedRawFile {
+  originalname: string;
+  buffer: Buffer;
+}
+
+export function isIgnoredPath(entryPath: string): boolean {
+  const normalized = entryPath.replace(/\\/g, '/');
+  const segments = normalized.split('/').filter(Boolean);
+  if (segments.length === 0) return true;
+
+  for (const seg of segments) {
+    if (IGNORED_SEGMENTS.has(seg.toLowerCase())) {
+      return true;
+    }
+  }
+
+  const fileName = segments[segments.length - 1].toLowerCase();
+  if (IGNORED_FILENAMES.has(fileName)) return true;
+
+  const ext = path.posix.extname(fileName);
+  if (IGNORED_EXTENSIONS.has(ext)) return true;
+
+  return false;
+}
+
+function sanitizeSafeRelativePath(relPath: string): string | null {
+  const posix = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!posix || posix.includes('\0')) return null;
+  const segments = posix.split('/').filter((s) => s !== '' && s !== '.');
+  if (segments.length === 0) return null;
+  if (segments.some((s) => s === '..')) return null;
+  return segments.join('/');
+}
+
+function sanitizeStudentId(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^_+|_+$/g, '') || 'unknown';
+}
+
+export function parseCanvasEntryPath(relPath: string): ParsedCanvasEntry | null {
+  const normalized = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const segments = normalized.split('/').filter(Boolean);
+  if (segments.length === 0) return null;
+
+  const baseName = segments[segments.length - 1];
+
+  // 1. Fixed 9-digit student ID with NO student name: 692115042(_LATE)?_109858_6785138_Tutorial1.zip
+  const noNameMatch = baseName.match(CANVAS_NO_NAME_REGEX);
+  if (noNameMatch?.groups) {
+    return {
+      studentId: noNameMatch.groups.studentId,
+      studentName: '-',
+      isCanvasLate: Boolean(noNameMatch.groups.late),
+      actualName: noNameMatch.groups.actualName,
+    };
+  }
+
+  // 2. Primary Canvas format (fixed 9-digit student ID + name): 692115041sukonpatpaowan(_LATE)?_119470_6779_Main.java
+  const primary = baseName.match(CANVAS_FILE_REGEX);
+  if (primary?.groups) {
+    return {
+      studentId: primary.groups.studentId,
+      studentName: primary.groups.studentName.trim() || '-',
+      isCanvasLate: Boolean(primary.groups.late),
+      actualName: primary.groups.actualName,
+    };
+  }
+
+  // 3. Underscore between fixed 9-digit ID and name: 692115041_Somchai(_LATE)?_119470_6779_Main.java
+  const underscoreId = baseName.match(CANVAS_UNDERSCORE_ID_REGEX);
+  if (underscoreId?.groups) {
+    return {
+      studentId: underscoreId.groups.studentId,
+      studentName: underscoreId.groups.studentName.replace(/_/g, ' ').trim() || '-',
+      isCanvasLate: Boolean(underscoreId.groups.late),
+      actualName: underscoreId.groups.actualName,
+    };
+  }
+
+  // 4. Fallback: variable-length numeric ID + name
+  const legacyNumeric = baseName.match(CANVAS_LEGACY_NUMERIC_REGEX);
+  if (legacyNumeric?.groups) {
+    return {
+      studentId: legacyNumeric.groups.studentId,
+      studentName: legacyNumeric.groups.studentName.trim() || '-',
+      isCanvasLate: Boolean(legacyNumeric.groups.late),
+      actualName: legacyNumeric.groups.actualName,
+    };
+  }
+
+  // 5. Fallback: non-numeric Canvas user key: somchai_jaidee(_LATE)?_12345_67890_Main.java
+  const keyMatch = baseName.match(CANVAS_KEY_REGEX);
+  if (keyMatch?.groups) {
+    const key = keyMatch.groups.studentKey;
+    const isPureDigits = /^\d+$/.test(key);
+    return {
+      studentId: isPureDigits ? key : sanitizeStudentId(key),
+      studentName: isPureDigits ? '-' : key.replace(/_/g, ' ').trim() || '-',
+      isCanvasLate: Boolean(keyMatch.groups.late),
+      actualName: keyMatch.groups.actualName,
+    };
+  }
+
+  // 6. Fallback: Per-student subdirectory layout: <studentFolder>/<file...>
+  if (segments.length >= 2) {
+    const folder = segments[0];
+    const cleanFolder = folder.replace(/_LATE/gi, '');
+    const fixedMatch = cleanFolder.match(/^(?<id>\d{9})[\s_-]*(?<name>.*)$/);
+    const anyNumMatch = fixedMatch ?? cleanFolder.match(/^(?<id>\d+)[\s_-]*(?<name>.*)$/);
+    const studentId = anyNumMatch?.groups?.id
+      ? anyNumMatch.groups.id
+      : sanitizeStudentId(cleanFolder);
+    const extractedName = anyNumMatch?.groups?.name?.replace(/_/g, ' ').trim();
+    const studentName = anyNumMatch?.groups?.id
+      ? extractedName || '-'
+      : cleanFolder.replace(/_/g, ' ').trim() || '-';
+    const actualName = segments.slice(1).join('/');
+    return {
+      studentId,
+      studentName,
+      isCanvasLate: /_LATE/i.test(folder) || /_LATE/i.test(baseName),
+      actualName,
+    };
+  }
+
+  return null;
+}
+
+async function writeSafeFile(baseDir: string, relPath: string, content: Buffer): Promise<void> {
+  const safeRel = sanitizeSafeRelativePath(relPath);
+  if (!safeRel || isIgnoredPath(safeRel)) return;
+
+  const target = path.resolve(baseDir, safeRel);
+  const resolvedBase = path.resolve(baseDir);
+  if (!target.startsWith(resolvedBase + path.sep)) {
+    return;
+  }
+
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  await fs.writeFile(target, content);
+}
+
+async function extractZipBufferRecursively(
+  zipBuffer: Buffer,
+  destDir: string,
+  subPrefix = '',
+  depth = 0
+): Promise<void> {
+  if (depth > 5) return;
+
+  let zip: AdmZip;
+  try {
+    zip = new AdmZip(zipBuffer);
+  } catch {
+    // Corrupted or non-zip file: skip safely
+    return;
+  }
+
+  const entries = zip.getEntries();
+  for (const entry of entries) {
+    if (entry.isDirectory) continue;
+    const entryName = entry.entryName.replace(/\\/g, '/');
+    const combinedRel = subPrefix ? `${subPrefix}/${entryName}` : entryName;
+
+    if (isIgnoredPath(combinedRel)) continue;
+
+    const safeRel = sanitizeSafeRelativePath(combinedRel);
+    if (!safeRel) continue;
+
+    const data = entry.getData();
+    if (safeRel.toLowerCase().endsWith('.zip')) {
+      const parentDir = path.posix.dirname(safeRel);
+      const nextPrefix = parentDir === '.' ? '' : parentDir;
+      await extractZipBufferRecursively(data, destDir, nextPrefix, depth + 1);
+    } else {
+      await writeSafeFile(destDir, safeRel, data);
+    }
+  }
+}
+
+async function collectFilesRecursive(dir: string, prefix = ''): Promise<string[]> {
+  let entries;
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const results: string[] = [];
+  for (const entry of entries) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const nested = await collectFilesRecursive(fullPath, rel);
+      results.push(...nested);
+    } else if (entry.isFile()) {
+      results.push(rel);
+    }
+  }
+  return results;
+}
+
+/**
+ * Checks whether a folder name looks like the root of a declared Java package
+ * inside any .java file underneath it.
+ */
+async function folderIsDeclaredPackageRoot(folderPath: string, folderName: string): Promise<boolean> {
+  const files = await collectFilesRecursive(folderPath);
+  const pkgRegex = new RegExp(`^\\s*package\\s+${escapeRegExp(folderName)}(?:\\.|\\s*;)`, 'm');
+
+  for (const rel of files) {
+    if (!rel.toLowerCase().endsWith('.java')) continue;
+    const content = await fs.readFile(path.join(folderPath, rel), 'utf-8');
+    if (pkgRegex.test(content)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Flattens redundant single-child wrapper folders inside rawDir
+ * (e.g. raw/Assignment1/src/Main.java -> raw/Main.java) while preserving
+ * legitimate Java package directories (e.g. raw/com/example/Main.java).
+ */
+export async function flattenRedundantFolders(rawDir: string): Promise<void> {
+  for (let pass = 0; pass < 8; pass++) {
+    const entries = await fs.readdir(rawDir, { withFileTypes: true });
+    const visible = entries.filter((e) => !isIgnoredPath(e.name));
+    if (visible.length !== 1 || !visible[0].isDirectory()) {
+      break;
+    }
+
+    const singleDirName = visible[0].name;
+    const singleDirPath = path.join(rawDir, singleDirName);
+    if (await folderIsDeclaredPackageRoot(singleDirPath, singleDirName)) {
+      break;
+    }
+
+    const tempMoveDir = path.join(rawDir, `__flatten_tmp_${Date.now()}`);
+    await fs.rename(singleDirPath, tempMoveDir);
+
+    const children = await fs.readdir(tempMoveDir, { withFileTypes: true });
+    for (const child of children) {
+      const src = path.join(tempMoveDir, child.name);
+      const dst = path.join(rawDir, child.name);
+      await fs.rename(src, dst);
+    }
+    await fs.rm(tempMoveDir, { recursive: true, force: true });
+  }
+}
+
+function stripCommentsForScan(source: string): string {
+  return source.replace(/("(?:\\.|[^"\\])*")|\/\*[\s\S]*?\*\/|\/\/.*$/gm, (match, str) => {
+    return str ? str : ' ';
+  });
+}
+
+/**
+ * Strips Canvas-appended duplicate suffixes (e.g. Main-1.java -> Main.java)
+ * when the file declares a matching public type `<BaseName>`.
+ */
+export async function normalizeCanvasJavaSuffixes(rawDir: string): Promise<void> {
+  const files = await collectFilesRecursive(rawDir);
+  for (const rel of files) {
+    if (!rel.toLowerCase().endsWith('.java')) continue;
+
+    const dirName = path.posix.dirname(rel);
+    const base = path.posix.basename(rel);
+    const suffixMatch = base.match(/^(?<cleanName>.+)-\d+\.java$/i);
+    if (!suffixMatch?.groups) continue;
+
+    const cleanBase = suffixMatch.groups.cleanName;
+    const fullOldPath = path.join(rawDir, rel);
+    const content = await fs.readFile(fullOldPath, 'utf-8');
+    const stripped = stripCommentsForScan(content);
+
+    const publicTypeRegex = new RegExp(
+      `\\bpublic\\s+(?:final\\s+|abstract\\s+)?(?:class|interface|enum|record)\\s+${escapeRegExp(cleanBase)}\\b`
+    );
+
+    if (!publicTypeRegex.test(stripped)) continue;
+
+    const cleanRel = dirName === '.' ? `${cleanBase}.java` : `${dirName}/${cleanBase}.java`;
+    const fullNewPath = path.join(rawDir, cleanRel);
+
+    await fs.rename(fullOldPath, fullNewPath);
+  }
+}
+
+export async function classifyStudentAssets(rawDir: string): Promise<{
+  javaFiles: string[];
+  csvFiles: string[];
+  imageFiles: string[];
+}> {
+  const allFiles = (await collectFilesRecursive(rawDir))
+    .map((f) => f.replace(/\\/g, '/'))
+    .filter((f) => !isIgnoredPath(f))
+    .sort((a, b) => a.localeCompare(b));
+
+  const javaFiles: string[] = [];
+  const csvFiles: string[] = [];
+  const imageFiles: string[] = [];
+
+  for (const rel of allFiles) {
+    const ext = path.posix.extname(rel).toLowerCase();
+    if (ext === '.java') {
+      javaFiles.push(rel);
+    } else if (ext === '.csv') {
+      csvFiles.push(rel);
+    } else if (IMAGE_EXTENSIONS.has(ext)) {
+      imageFiles.push(rel);
+    }
+  }
+
+  return { javaFiles, csvFiles, imageFiles };
+}
+
+/**
+ * Strips a single top-level wrapper folder from archive entries if every
+ * non-ignored entry shares the exact same first path segment (e.g. `submissions/...`)
+ * AND that first segment does not itself look like a student folder containing files.
+ */
+function stripCommonWrapperPrefix(entryNames: string[]): string[] {
+  if (entryNames.length === 0) return entryNames;
+  const split = entryNames.map((n) => n.replace(/\\/g, '/').replace(/^\/+/, '').split('/').filter(Boolean));
+  if (split.some((parts) => parts.length < 2)) return entryNames;
+
+  const first = split[0][0];
+  if (!split.every((parts) => parts[0] === first)) return entryNames;
+
+  // If the first segment itself looks like a studentId folder and all files are inside one student,
+  // don't strip unless the inner names match Canvas flattened naming.
+  const allInnerMatchCanvas = split.every((parts) => {
+    const leaf = parts[parts.length - 1];
+    return (
+      CANVAS_NO_NAME_REGEX.test(leaf) ||
+      CANVAS_FILE_REGEX.test(leaf) ||
+      CANVAS_UNDERSCORE_ID_REGEX.test(leaf) ||
+      CANVAS_LEGACY_NUMERIC_REGEX.test(leaf) ||
+      CANVAS_KEY_REGEX.test(leaf)
+    );
+  });
+
+  if (allInnerMatchCanvas || !/^\d+/.test(first)) {
+    return split.map((parts) => parts.slice(1).join('/'));
+  }
+
+  return entryNames;
+}
+
+export interface IngestEntry {
+  relPath: string;
+  buffer: Buffer;
+}
+
+export async function ingestSubmissionEntries(
+  assignmentId: string,
+  entries: IngestEntry[]
+): Promise<IngestResult> {
+  const validEntries = entries.filter((e) => !isIgnoredPath(e.relPath));
+  const strippedNames = stripCommonWrapperPrefix(validEntries.map((e) => e.relPath));
+
+  const students: Record<string, StudentSubmission> = {};
+  const unparsedFiles: string[] = [];
+  const now = new Date().toISOString();
+
+  for (let i = 0; i < validEntries.length; i++) {
+    const entry = validEntries[i];
+    const relName = strippedNames[i];
+    const parsed = parseCanvasEntryPath(relName);
+
+    if (!parsed) {
+      unparsedFiles.push(entry.relPath);
+      continue;
+    }
+
+    const { studentId, studentName, isCanvasLate, actualName } = parsed;
+    if (!students[studentId]) {
+      students[studentId] = {
+        studentId,
+        studentName,
+        isCanvasLate,
+        status: 'UNCOMPILED',
+        javaFiles: [],
+        csvFiles: [],
+        imageFiles: [],
+        detectedMainClasses: [],
+        selectedMainClass: null,
+        execution: null,
+        resubmissionDeadline: null,
+        score: null,
+        comment: '',
+        canvasSubmitted: false,
+        updatedAt: now,
+      };
+    } else {
+      if (isCanvasLate) {
+        students[studentId].isCanvasLate = true;
+      }
+      if (students[studentId].studentName === '-' && studentName !== '-') {
+        students[studentId].studentName = studentName;
+      }
+    }
+
+    const rawDir = getStudentRawDir(assignmentId, studentId);
+    await fs.mkdir(rawDir, { recursive: true });
+
+    if (actualName.toLowerCase().endsWith('.zip')) {
+      await extractZipBufferRecursively(entry.buffer, rawDir);
+    } else {
+      await writeSafeFile(rawDir, actualName, entry.buffer);
+    }
+  }
+
+  for (const student of Object.values(students)) {
+    const rawDir = getStudentRawDir(assignmentId, student.studentId);
+    await flattenRedundantFolders(rawDir);
+    await normalizeCanvasJavaSuffixes(rawDir);
+    const assets = await classifyStudentAssets(rawDir);
+    student.javaFiles = assets.javaFiles;
+    student.csvFiles = assets.csvFiles;
+    student.imageFiles = assets.imageFiles;
+  }
+
+  return { students, unparsedFiles };
+}
+
+export async function ingestCanvasSubmissionZip(
+  assignmentId: string,
+  submissionZipBuffer: Buffer
+): Promise<IngestResult> {
+  const zip = new AdmZip(submissionZipBuffer);
+  const rawEntries = zip.getEntries().filter((e) => !e.isDirectory);
+  return ingestSubmissionEntries(
+    assignmentId,
+    rawEntries.map((e) => ({ relPath: e.entryName, buffer: e.getData() }))
+  );
+}
+
+export async function ingestCanvasSubmissionFiles(
+  assignmentId: string,
+  entries: IngestEntry[]
+): Promise<IngestResult> {
+  return ingestSubmissionEntries(assignmentId, entries);
+}
+
+export async function ingestStudentResubmission(
+  assignmentId: string,
+  studentId: string,
+  files: UploadedRawFile[]
+): Promise<{ javaFiles: string[]; csvFiles: string[]; imageFiles: string[] }> {
+  const rawDir = getStudentRawDir(assignmentId, studentId);
+  await fs.rm(rawDir, { recursive: true, force: true });
+  await fs.mkdir(rawDir, { recursive: true });
+
+  for (const file of files) {
+    const original = file.originalname.replace(/\\/g, '/');
+    // If the student re-uploaded a Canvas-named file directly, extract actualName if possible
+    const parsed = parseCanvasEntryPath(original);
+    const targetName = parsed ? parsed.actualName : path.posix.basename(original);
+
+    if (targetName.toLowerCase().endsWith('.zip')) {
+      await extractZipBufferRecursively(file.buffer, rawDir);
+    } else {
+      await writeSafeFile(rawDir, targetName, file.buffer);
+    }
+  }
+
+  await flattenRedundantFolders(rawDir);
+  await normalizeCanvasJavaSuffixes(rawDir);
+  return classifyStudentAssets(rawDir);
+}
