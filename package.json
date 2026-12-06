@@ -1,25 +1,17 @@
 {
   "name": "ta-grading-helper-system",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "vue-tsc -b && vite build",
-    "preview": "vite preview"
-  },
-  "dependencies": {
-    "vue": "^3.5.46"
+    "dev": "concurrently -n server,client -c cyan,magenta \"pnpm --filter server dev\" \"pnpm --filter client dev\"",
+    "dev:server": "pnpm --filter server dev",
+    "dev:client": "pnpm --filter client dev",
+    "build": "pnpm --filter server build && pnpm --filter client build",
+    "typecheck": "pnpm --filter server typecheck && pnpm --filter client typecheck",
+    "test": "pnpm --filter server test && pnpm --filter client test"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
-    "@vitejs/devtools": "^0.8.3",
-    "@vitejs/devtools-rolldown": "^0.8.3",
-    "@vitejs/devtools-vite": "^0.8.3",
-    "@vitejs/plugin-vue": "^6.0.11",
-    "@vue/tsconfig": "^0.9.1",
-    "typescript": "~6.0.3",
-    "vite": "^8.4.0",
-    "vue-tsc": "^3.3.14"
+    "concurrently": "^9.1.2"
   }
 }
