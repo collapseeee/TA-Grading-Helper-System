@@ -1,16 +1,8 @@
-# IDE
-.vscode
-
-# OS
-.DS_Store
-Thumbs.db
-
-# Environment variables
-.env
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
+node_modules/
+dist/
+dist-ssr
+workspace/
+*.tmp
 
 # Logs
 logs
@@ -21,16 +13,20 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
-node_modules
-dist
-dist-ssr
-*.local
+# Environment variables
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
 
-# Editor directories and files
+# OS & IDE
+.DS_Store
+Thumbs.db
 .vscode/*
 !.vscode/extensions.json
 .idea
-.DS_Store
+*.local
 *.suo
 *.ntvs*
 *.njsproj
