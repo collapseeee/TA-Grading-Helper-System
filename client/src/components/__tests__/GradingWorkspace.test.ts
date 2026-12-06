@@ -1,0 +1,292 @@
+import { flushPromises, mount } from '@vue/test-utils';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { AssignmentConfig, StudentSubmission } from '../../types';
+import GradingWorkspace from '../GradingWorkspace.vue';
+
+const mockApi = vi.hoisted(() => ({
+  fetchStudentSource: vi.fn(),
+  saveStudentSource: vi.fn(),
+  updateStudentGrade: vi.fn(),
+  rerunStudent: vi.fn(),
+  markStudentFixing: vi.fn(),
+  getStudentFileUrl: vi.fn(
+    (assignmentId: string, studentId: string, relPath: string) =>
+      `/files/${assignmentId}/students/${studentId}/${relPath}`
+  ),
+}));
+
+vi.mock('../../api/client', () => mockApi);
+
+const ASSIGNMENT: AssignmentConfig = {
+  id: 'asg-1',
+  name: 'Lab 1',
+  dueDate: '2026-12-10T16:59:00.000Z',
+  maxScore: 10,
+  expectedOutput: 'EXPECTED',
+  authoritativeCsvName: '',
+  hasReferenceCsv: false,
+  cliArgs: [],
+  stdinInput: '',
+  timeoutMs: 5000,
+  normalizeWhitespace: true,
+  createdAt: '2026-12-01T00:00:00.000Z',
+  updatedAt: '2026-12-01T00:00:00.000Z',
+};
+
+function makeStudent(overrides: Partial<StudentSubmission>): StudentSubmission {
+  return {
+    studentId: '692115001',
+    studentName: 'Student',
+    isCanvasLate: false,
+    status: 'PENDING',
+    javaFiles: ['Main.java', 'Helper.java'],
+    csvFiles: [],
+    imageFiles: ['output.png'],
+    detectedMainClasses: ['Main'],
+    selectedMainClass: 'Main',
+    execution: {
+      compileSuccess: true,
+      compileStderr: '',
+      stdout: 'ACTUAL',
+      stderr: '',
+      exitCode: 0,
+      timedOut: false,
+      durationMs: 25,
+      executedAt: '2026-12-01T00:00:00.000Z',
+    },
+    resubmissionDeadline: null,
+    score: null,
+    comment: '',
+    canvasSubmitted: false,
+    updatedAt: '2026-12-01T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function createDeferred<T>() {
+  let resolve!: (val: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe('GradingWorkspace per-student display and save isolation', () => {
+  const studentA = makeStudent({
+    studentId: '692115001',
+    studentName: 'Alice',
+    status: 'REVIEWED',
+    score: 8,
+    comment: 'Good work Alice',
+  });
+
+  const studentB = makeStudent({
+    studentId: '692115002',
+    studentName: 'Bob',
+    status: 'PENDING',
+    score: 5,
+    comment: 'Needs fix Bob',
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockApi.fetchStudentSource.mockImplementation(
+      async (_asgId: string, studentId: string, file: string) => {
+        if (studentId === '692115001') {
+          return {
+            file,
+            content:
+              file === 'Main.java'
+                ? 'public class Main { /* STUDENT_A_CODE */ }'
+                : 'public class Helper { /* STUDENT_A_HELPER */ }',
+          };
+        }
+        return {
+          file,
+          content:
+            file === 'Main.java'
+              ? 'public class Main { /* STUDENT_B_CODE */ }'
+              : 'public class Helper { /* STUDENT_B_HELPER */ }',
+        };
+      }
+    );
+  });
+
+  it('displays each student’s own Java files, score, comment, and screenshot URL when switching', async () => {
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: ASSIGNMENT,
+        students: [studentA, studentB],
+        selectedStudentId: '692115001',
+      },
+    });
+    await flushPromises();
+
+    // Student A rendered accurately
+    expect(wrapper.text()).toContain('STUDENT_A_CODE');
+    expect(wrapper.text()).not.toContain('STUDENT_B_CODE');
+    const scoreInputA = wrapper.find('input[type="number"]').element as HTMLInputElement;
+    const commentBoxA = wrapper.find('textarea[placeholder*="Feedback"]').element as HTMLTextAreaElement;
+    expect(scoreInputA.value).toBe('8');
+    expect(commentBoxA.value).toBe('Good work Alice');
+
+    // Check Student A screenshot URL
+    const screenshotsBtnA = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Screenshots (1)'));
+    await screenshotsBtnA!.trigger('click');
+    const imgA = wrapper.find('img');
+    expect(imgA.attributes('src')).toBe('/files/asg-1/students/692115001/output.png');
+
+    // Switch to Student B
+    await wrapper.setProps({ selectedStudentId: '692115002' });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('STUDENT_B_CODE');
+    expect(wrapper.text()).not.toContain('STUDENT_A_CODE');
+    const scoreInputB = wrapper.find('input[type="number"]').element as HTMLInputElement;
+    const commentBoxB = wrapper.find('textarea[placeholder*="Feedback"]').element as HTMLTextAreaElement;
+    expect(scoreInputB.value).toBe('5');
+    expect(commentBoxB.value).toBe('Needs fix Bob');
+
+    // Check Student B Helper.java tab & screenshot URL
+    const helperBtnB = wrapper.findAll('button').find((b) => b.text().trim() === 'Helper.java');
+    await helperBtnB!.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('STUDENT_B_HELPER');
+    expect(wrapper.text()).not.toContain('STUDENT_A_HELPER');
+
+    const screenshotsBtnB = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Screenshots (1)'));
+    await screenshotsBtnB!.trigger('click');
+    const imgB = wrapper.find('img');
+    expect(imgB.attributes('src')).toBe('/files/asg-1/students/692115002/output.png');
+  });
+
+  it('ignores stale fetchStudentSource response when switching students rapidly', async () => {
+    const deferredA = createDeferred<{ file: string; content: string }>();
+    const deferredB = createDeferred<{ file: string; content: string }>();
+
+    mockApi.fetchStudentSource.mockImplementation((_asgId: string, studentId: string) => {
+      return studentId === '692115001' ? deferredA.promise : deferredB.promise;
+    });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: ASSIGNMENT,
+        students: [studentA, studentB],
+        selectedStudentId: '692115001',
+      },
+    });
+
+    // Switch immediately to Student B before Student A's fetch finishes
+    await wrapper.setProps({ selectedStudentId: '692115002' });
+
+    // Student B finishes first
+    deferredB.resolve({ file: 'Main.java', content: 'public class Main { /* STUDENT_B_CODE */ }' });
+    await flushPromises();
+    expect(wrapper.text()).toContain('STUDENT_B_CODE');
+
+    // Now Student A's delayed response arrives — must NOT overwrite Student B's display
+    deferredA.resolve({ file: 'Main.java', content: 'public class Main { /* STUDENT_A_CODE */ }' });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('STUDENT_B_CODE');
+    expect(wrapper.text()).not.toContain('STUDENT_A_CODE');
+  });
+
+  it('saves score and comment to the exact currently selected student', async () => {
+    const updatedB: StudentSubmission = {
+      ...studentB,
+      score: 7,
+      status: 'REVIEWED',
+      comment: 'Updated comment for Bob',
+    };
+    mockApi.updateStudentGrade.mockResolvedValueOnce({ student: updatedB });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: ASSIGNMENT,
+        students: [studentA, studentB],
+        selectedStudentId: '692115002',
+      },
+    });
+    await flushPromises();
+
+    await wrapper.find('input[type="number"]').setValue('7');
+    await wrapper
+      .find('textarea[placeholder*="Feedback"]')
+      .setValue('Updated comment for Bob');
+
+    const saveBtn = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Save Grade & Comment'));
+    await saveBtn!.trigger('click');
+    await flushPromises();
+
+    expect(mockApi.updateStudentGrade).toHaveBeenCalledTimes(1);
+    expect(mockApi.updateStudentGrade).toHaveBeenCalledWith('asg-1', '692115002', {
+      score: 7,
+      status: 'PENDING',
+      comment: 'Updated comment for Bob',
+      canvasSubmitted: false,
+    });
+
+    const emitted = wrapper.emitted('student-updated');
+    expect(emitted).toBeTruthy();
+    expect((emitted![0][0] as StudentSubmission).studentId).toBe('692115002');
+    expect((emitted![0][0] as StudentSubmission).comment).toBe('Updated comment for Bob');
+  });
+
+  it('displays the newly saved Java file content after editing and saving', async () => {
+    const newCode = 'public class Main { /* SAVED_NEW_CODE */ }';
+    const updatedA: StudentSubmission = {
+      ...studentA,
+      status: 'CORRECT',
+      score: 10,
+    };
+    mockApi.saveStudentSource.mockResolvedValueOnce({ student: updatedA });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: ASSIGNMENT,
+        students: [studentA, studentB],
+        selectedStudentId: '692115001',
+      },
+    });
+    await flushPromises();
+    expect(wrapper.text()).toContain('STUDENT_A_CODE');
+
+    // Toggle edit mode, modify code, and save
+    const editBtn = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Edit & Re-run'));
+    await editBtn!.trigger('click');
+
+    const codeEditor = wrapper.find('textarea[spellcheck="false"]');
+    await codeEditor.setValue(newCode);
+
+    const saveCodeBtn = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Save & Re-run'));
+    await saveCodeBtn!.trigger('click');
+    await flushPromises();
+
+    expect(mockApi.saveStudentSource).toHaveBeenCalledWith(
+      'asg-1',
+      '692115001',
+      'Main.java',
+      newCode
+    );
+
+    // Simulate parent updating the students prop with the returned student object
+    await wrapper.setProps({ students: [updatedA, studentB] });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('SAVED_NEW_CODE');
+    expect(wrapper.text()).not.toContain('STUDENT_A_CODE');
+  });
+});
