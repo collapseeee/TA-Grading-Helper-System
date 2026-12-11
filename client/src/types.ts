@@ -1,3 +1,5 @@
+export type LatePenaltyTier = 'NONE' | 'WEEK_1' | 'OVER_WEEK_1';
+
 export type SubmissionStatus =
   | 'UNCOMPILED'
   | 'COMPILE_ERROR'
@@ -40,6 +42,9 @@ export interface StudentSubmission {
   studentId: string;
   studentName: string;
   isCanvasLate: boolean;
+  latePenaltyTier?: LatePenaltyTier;
+  latePenaltyManual?: boolean;
+  submittedAt?: string | null;
   status: SubmissionStatus;
   javaFiles: string[];
   csvFiles: string[];

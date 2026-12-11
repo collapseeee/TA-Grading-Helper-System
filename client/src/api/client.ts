@@ -1,5 +1,6 @@
 import type {
   AppStatePayload,
+  LatePenaltyTier,
   StudentSubmission,
   SubmissionStatus,
 } from '../types';
@@ -69,7 +70,9 @@ export function setupAssignment(payload: SetupPayload): Promise<AppStatePayload>
     const paths = payload.submissionFolderFiles.map(
       (f) => f.webkitRelativePath || f.name
     );
+    const lastModified = payload.submissionFolderFiles.map((f) => f.lastModified);
     form.append('submissionPaths', JSON.stringify(paths));
+    form.append('submissionLastModified', JSON.stringify(lastModified));
     for (const file of payload.submissionFolderFiles) {
       form.append('submissionFiles', file);
     }
@@ -210,6 +213,7 @@ export function updateStudentGrade(
     status?: SubmissionStatus;
     comment?: string;
     canvasSubmitted?: boolean;
+    latePenaltyTier?: LatePenaltyTier;
   }
 ): Promise<{ student: StudentSubmission }> {
   return requestJson<{ student: StudentSubmission }>(
