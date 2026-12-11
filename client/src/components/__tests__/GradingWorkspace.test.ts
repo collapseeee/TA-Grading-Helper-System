@@ -289,4 +289,105 @@ describe('GradingWorkspace per-student display and save isolation', () => {
     expect(wrapper.text()).toContain('SAVED_NEW_CODE');
     expect(wrapper.text()).not.toContain('STUDENT_A_CODE');
   });
+
+  it('displays late badges and updates score + late note when changing late tier on a CORRECT student', async () => {
+    const lateCorrect = makeStudent({
+      studentId: '692115003',
+      studentName: 'Carol',
+      isCanvasLate: true,
+      latePenaltyTier: 'WEEK_1',
+      status: 'CORRECT',
+      score: 7.5,
+      comment: '[Late submission: -25% (≤ 1 week)]',
+    });
+    const updatedCarol: StudentSubmission = {
+      ...lateCorrect,
+      latePenaltyTier: 'OVER_WEEK_1',
+      latePenaltyManual: true,
+      score: 5,
+      comment: '[Late submission: -50% (> 1 week)]',
+    };
+    mockApi.updateStudentGrade.mockResolvedValueOnce({ student: updatedCarol });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: ASSIGNMENT,
+        students: [lateCorrect],
+        selectedStudentId: '692115003',
+      },
+    });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('LATE -25%');
+    expect(wrapper.text()).toContain('Late Judgement');
+
+    const overWeekBtn = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('>1 wk (-50%)'));
+    await overWeekBtn!.trigger('click');
+    await flushPromises();
+
+    expect(mockApi.updateStudentGrade).toHaveBeenCalledWith('asg-1', '692115003', {
+      score: 5,
+      status: 'CORRECT',
+      comment: '[Late submission: -50% (> 1 week)]',
+      canvasSubmitted: false,
+      latePenaltyTier: 'OVER_WEEK_1',
+    });
+  });
+
+  it('applies -25% quick-deduct button on a PENDING student without double-deducting on save', async () => {
+    const latePending = makeStudent({
+      studentId: '692115004',
+      studentName: 'Dave',
+      isCanvasLate: true,
+      latePenaltyTier: 'WEEK_1',
+      status: 'PENDING',
+      score: null,
+      comment: '',
+    });
+    mockApi.updateStudentGrade.mockResolvedValueOnce({
+      student: {
+        ...latePending,
+        status: 'REVIEWED',
+        score: 6,
+        comment: '[Late submission: -25% (≤ 1 week)]',
+      },
+    });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: ASSIGNMENT,
+        students: [latePending],
+        selectedStudentId: '692115004',
+      },
+    });
+    await flushPromises();
+
+    await wrapper.find('input[type="number"]').setValue('8');
+    const deduct25Btn = wrapper
+      .findAll('button')
+      .find((b) => b.text().trim() === '-25%');
+    await deduct25Btn!.trigger('click');
+
+    const scoreEl = wrapper.find('input[type="number"]').element as HTMLInputElement;
+    const commentEl = wrapper.find('textarea[placeholder*="Feedback"]')
+      .element as HTMLTextAreaElement;
+    expect(scoreEl.value).toBe('6');
+    expect(commentEl.value).toBe('[Late submission: -25% (≤ 1 week)]');
+
+    const saveBtn = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Save Grade & Comment'));
+    await saveBtn!.trigger('click');
+    await flushPromises();
+
+    expect(mockApi.updateStudentGrade).toHaveBeenCalledWith('asg-1', '692115004', {
+      score: 6,
+      status: 'PENDING',
+      comment: '[Late submission: -25% (≤ 1 week)]',
+      canvasSubmitted: false,
+      latePenaltyTier: 'WEEK_1',
+    });
+  });
 });

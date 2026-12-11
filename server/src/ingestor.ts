@@ -408,6 +408,14 @@ function stripCommonWrapperPrefix(entryNames: string[]): string[] {
 export interface IngestEntry {
   relPath: string;
   buffer: Buffer;
+  lastModifiedMs?: number;
+}
+
+function toValidSubmittedIso(ms?: number): string | null {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return null;
+  // Ignore DOS ZIP epoch placeholder (1980-01-01) and invalid pre-2000 dates
+  if (ms < Date.UTC(2000, 0, 1)) return null;
+  return new Date(ms).toISOString();
 }
 
 export async function ingestSubmissionEntries(
@@ -432,11 +440,14 @@ export async function ingestSubmissionEntries(
     }
 
     const { studentId, studentName, isCanvasLate, actualName } = parsed;
+    const entrySubmittedIso = toValidSubmittedIso(entry.lastModifiedMs);
     if (!students[studentId]) {
       students[studentId] = {
         studentId,
         studentName,
         isCanvasLate,
+        latePenaltyTier: isCanvasLate ? 'WEEK_1' : 'NONE',
+        submittedAt: entrySubmittedIso,
         status: 'UNCOMPILED',
         javaFiles: [],
         csvFiles: [],
@@ -453,6 +464,16 @@ export async function ingestSubmissionEntries(
     } else {
       if (isCanvasLate) {
         students[studentId].isCanvasLate = true;
+        if (students[studentId].latePenaltyTier === 'NONE') {
+          students[studentId].latePenaltyTier = 'WEEK_1';
+        }
+      }
+      if (
+        entrySubmittedIso &&
+        (!students[studentId].submittedAt ||
+          Date.parse(entrySubmittedIso) > Date.parse(students[studentId].submittedAt!))
+      ) {
+        students[studentId].submittedAt = entrySubmittedIso;
       }
       if (students[studentId].studentName === '-' && studentName !== '-') {
         students[studentId].studentName = studentName;
@@ -490,7 +511,14 @@ export async function ingestCanvasSubmissionZip(
   const rawEntries = zip.getEntries().filter((e) => !e.isDirectory);
   return ingestSubmissionEntries(
     assignmentId,
-    rawEntries.map((e) => ({ relPath: e.entryName, buffer: e.getData() }))
+    rawEntries.map((e) => ({
+      relPath: e.entryName,
+      buffer: e.getData(),
+      lastModifiedMs:
+        e.header?.time instanceof Date && !Number.isNaN(e.header.time.getTime())
+          ? e.header.time.getTime()
+          : undefined,
+    }))
   );
 }
 

@@ -172,6 +172,10 @@ export function migrateReviewedStatus(grades: GradesDatabase): boolean {
   const now = new Date().toISOString();
 
   for (const student of Object.values(grades)) {
+    if (!student.latePenaltyTier) {
+      student.latePenaltyTier = student.isCanvasLate ? 'WEEK_1' : 'NONE';
+      modified = true;
+    }
     if (student.status === 'PENDING' && student.score !== null) {
       student.status = 'REVIEWED';
       student.updatedAt = now;
