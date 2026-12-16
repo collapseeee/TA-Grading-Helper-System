@@ -10,7 +10,25 @@ import type { AssignmentConfig, StudentSubmission } from './types.js';
 const PACKAGE_REGEX = /\bpackage\s+([\w.]+)\s*;/;
 const MAIN_METHOD_REGEX =
   /\b(?:public\s+static|static\s+public)\s+void\s+main\s*\(\s*(?:final\s+)?String(?:\s*\[\s*\]\s*\w+|\s+\w+\s*\[\s*\]|\s*\.\.\.\s*\w+)/;
-const CSV_LITERAL_REGEX = /"([^"\\]+\.csv)"/gi;
+const CSV_LITERAL_REGEX = /"((?:\\.|[^"\\])*?\.csv)"/gi;
+
+function scoreJavaSourcePath(relPath: string): number {
+  const norm = relPath.replace(/\\/g, '/').toLowerCase();
+  let score = 0;
+  if (norm.split('/').includes('src')) score += 10;
+  if (!/(^|\/)(backup|old|copy|temp|tmp)\b/.test(norm)) score += 5;
+  return score;
+}
+
+function isVsCodeBoilerplateApp(fqcn: string, strippedSource: string): boolean {
+  if (fqcn !== 'App') return false;
+  if (!/"Hello,\s*World!"/.test(strippedSource)) return false;
+  return !/\b(Scanner|File|Files|BufferedReader|FileReader|args\[)/.test(strippedSource);
+}
+
+function unescapeCsvLiteral(rawLiteral: string): string {
+  return rawLiteral.replace(/\\\\/g, '/').replace(/\\(["'])/g, '$1');
+}
 
 /**
  * Strips /* ... * / block comments and // line comments while preserving
@@ -50,8 +68,8 @@ export async function prepareStudentSandbox(
   await fs.mkdir(srcDir, { recursive: true });
   await fs.mkdir(outDir, { recursive: true });
 
-  const javaFilePaths: string[] = [];
-  const detectedSet = new Set<string>();
+  const writtenTargets = new Map<string, number>();
+  const detectedBoilerplate = new Map<string, boolean>();
   const csvLiteralSet = new Set<string>();
 
   for (const relJavaPath of student.javaFiles) {
@@ -74,24 +92,40 @@ export async function prepareStudentSandbox(
     await fs.mkdir(targetDir, { recursive: true });
 
     const targetFilePath = path.join(targetDir, originalFileName);
-    await fs.writeFile(targetFilePath, content, 'utf-8');
-    javaFilePaths.push(targetFilePath);
+    const candidateScore = scoreJavaSourcePath(relJavaPath);
+    const prevScore = writtenTargets.get(targetFilePath);
+    if (prevScore === undefined || candidateScore > prevScore) {
+      await fs.writeFile(targetFilePath, content, 'utf-8');
+      writtenTargets.set(targetFilePath, candidateScore);
+    }
 
     if (MAIN_METHOD_REGEX.test(stripped)) {
       const fqcn = pkgName ? `${pkgName}.${className}` : className;
-      detectedSet.add(fqcn);
+      const isBoilerplate = isVsCodeBoilerplateApp(fqcn, stripped);
+      const prevFlag = detectedBoilerplate.get(fqcn);
+      if (prevFlag === undefined) {
+        detectedBoilerplate.set(fqcn, isBoilerplate);
+      } else {
+        detectedBoilerplate.set(fqcn, prevFlag && isBoilerplate);
+      }
     }
 
     let csvMatch: RegExpExecArray | null;
     CSV_LITERAL_REGEX.lastIndex = 0;
     while ((csvMatch = CSV_LITERAL_REGEX.exec(stripped)) !== null) {
       if (csvMatch[1]) {
-        csvLiteralSet.add(csvMatch[1]);
+        csvLiteralSet.add(unescapeCsvLiteral(csvMatch[1]));
       }
     }
   }
 
-  const detectedMainClasses = Array.from(detectedSet).sort((a, b) => a.localeCompare(b));
+  const javaFilePaths = Array.from(writtenTargets.keys());
+  const detectedMainClasses = Array.from(detectedBoilerplate.entries())
+    .sort(([a, aBoilerplate], [b, bBoilerplate]) => {
+      if (aBoilerplate !== bBoilerplate) return aBoilerplate ? 1 : -1;
+      return a.localeCompare(b);
+    })
+    .map(([fqcn]) => fqcn);
   student.detectedMainClasses = detectedMainClasses;
   if (
     !student.selectedMainClass ||
@@ -189,7 +223,7 @@ export async function injectAuthoritativeCsv(
         let match: RegExpExecArray | null;
         CSV_LITERAL_REGEX.lastIndex = 0;
         while ((match = CSV_LITERAL_REGEX.exec(stripped)) !== null) {
-          if (match[1]) targets.add(match[1]);
+          if (match[1]) targets.add(unescapeCsvLiteral(match[1]));
         }
       } catch {
         // Ignore unreadable file

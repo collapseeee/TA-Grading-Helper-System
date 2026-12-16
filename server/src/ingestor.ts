@@ -24,15 +24,15 @@ const CANVAS_LEGACY_NUMERIC_REGEX =
 const CANVAS_KEY_REGEX =
   /^(?<studentKey>.+?)(?<late>_LATE)?_(?<subId>\d+)_(?<fileId>\d+)_(?<actualName>.+)$/;
 
-const IGNORED_SEGMENTS = new Set([
+const ALWAYS_IGNORED_SEGMENTS = new Set([
   '__macosx',
   '.idea',
   '.vscode',
   '.git',
-  'bin',
-  'target',
-  'build',
+  'node_modules',
 ]);
+
+const BUILD_OUTPUT_SEGMENTS = new Set(['bin', 'target', 'build']);
 
 const IGNORED_FILENAMES = new Set(['.ds_store', 'thumbs.db']);
 const IGNORED_EXTENSIONS = new Set(['.class', '.jar']);
@@ -61,17 +61,24 @@ export function isIgnoredPath(entryPath: string): boolean {
   const segments = normalized.split('/').filter(Boolean);
   if (segments.length === 0) return true;
 
-  for (const seg of segments) {
-    if (IGNORED_SEGMENTS.has(seg.toLowerCase())) {
-      return true;
-    }
-  }
-
   const fileName = segments[segments.length - 1].toLowerCase();
+  if (fileName.startsWith('._')) return true;
   if (IGNORED_FILENAMES.has(fileName)) return true;
 
   const ext = path.posix.extname(fileName);
   if (IGNORED_EXTENSIONS.has(ext)) return true;
+
+  const isJavaFile = ext === '.java';
+
+  for (const seg of segments) {
+    const lowerSeg = seg.toLowerCase();
+    if (ALWAYS_IGNORED_SEGMENTS.has(lowerSeg)) {
+      return true;
+    }
+    if (!isJavaFile && BUILD_OUTPUT_SEGMENTS.has(lowerSeg)) {
+      return true;
+    }
+  }
 
   return false;
 }
@@ -79,10 +86,20 @@ export function isIgnoredPath(entryPath: string): boolean {
 function sanitizeSafeRelativePath(relPath: string): string | null {
   const posix = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
   if (!posix || posix.includes('\0')) return null;
-  const segments = posix.split('/').filter((s) => s !== '' && s !== '.');
-  if (segments.length === 0) return null;
-  if (segments.some((s) => s === '..')) return null;
-  return segments.join('/');
+  const rawSegments = posix.split('/').filter((s) => s !== '' && s !== '.');
+  if (rawSegments.length === 0) return null;
+
+  const sanitized: string[] = [];
+  for (let i = 0; i < rawSegments.length; i++) {
+    let seg = rawSegments[i];
+    if (seg === '..') return null;
+    if (i < rawSegments.length - 1) {
+      seg = seg.replace(/[\s.]+$/g, '');
+    }
+    if (!seg || seg === '.' || seg === '..') return null;
+    sanitized.push(seg);
+  }
+  return sanitized.join('/');
 }
 
 function sanitizeStudentId(raw: string): string {
@@ -198,7 +215,7 @@ async function extractZipBufferRecursively(
   subPrefix = '',
   depth = 0
 ): Promise<void> {
-  if (depth > 5) return;
+  if (depth > 10) return;
 
   let zip: AdmZip;
   try {
@@ -263,7 +280,7 @@ async function folderIsDeclaredPackageRoot(folderPath: string, folderName: strin
   for (const rel of files) {
     if (!rel.toLowerCase().endsWith('.java')) continue;
     const content = await fs.readFile(path.join(folderPath, rel), 'utf-8');
-    if (pkgRegex.test(content)) {
+    if (pkgRegex.test(stripCommentsForScan(content))) {
       return true;
     }
   }
@@ -280,9 +297,11 @@ function escapeRegExp(text: string): string {
  * legitimate Java package directories (e.g. raw/com/example/Main.java).
  */
 export async function flattenRedundantFolders(rawDir: string): Promise<void> {
-  for (let pass = 0; pass < 8; pass++) {
+  for (let pass = 0; pass < 32; pass++) {
     const entries = await fs.readdir(rawDir, { withFileTypes: true });
-    const visible = entries.filter((e) => !isIgnoredPath(e.name));
+    const visible = entries.filter((e) =>
+      e.isDirectory() ? !ALWAYS_IGNORED_SEGMENTS.has(e.name.toLowerCase()) : !isIgnoredPath(e.name)
+    );
     if (visible.length !== 1 || !visible[0].isDirectory()) {
       break;
     }

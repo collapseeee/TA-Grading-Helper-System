@@ -1,0 +1,183 @@
+import AdmZip from 'adm-zip';
+import fs from 'node:fs/promises';
+import type { Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { app } from '../index.js';
+import type { AppStatePayload } from '../types.js';
+
+let tmpWorkspaceDir = '';
+let server: Server;
+let baseUrl = '';
+
+describe('Deep directory levels inside student .zip submissions', () => {
+  beforeAll(async () => {
+    tmpWorkspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), 'taghs-deepzip-test-'));
+    process.env.TAGHS_WORKSPACE_DIR = tmpWorkspaceDir;
+
+    await new Promise<void>((resolve) => {
+      server = app.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr = server.address() as AddressInfo;
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+  }, 30_000);
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => {
+      if (!server) {
+        resolve();
+        return;
+      }
+      server.close(() => resolve());
+    });
+    delete process.env.TAGHS_WORKSPACE_DIR;
+    if (tmpWorkspaceDir) {
+      await fs.rm(tmpWorkspaceDir, { recursive: true, force: true });
+    }
+  });
+
+  it('extracts, compiles, and grades .java inside deeply nested folders, nested zips, VS Code boilerplate + src/T1, build/, and duplicate basenames', async () => {
+    const outer = new AdmZip();
+
+    // 1. Deeply nested directory (11+ levels) with sibling README, screenshot, trailing space dir, and macOS ._ junk
+    const zip1 = new AdmZip();
+    zip1.addFile('Lab/README.md', Buffer.from('# Lab', 'utf-8'));
+    zip1.addFile('Lab/screenshot.png', Buffer.from('89504e470d0a1a0a', 'hex'));
+    zip1.addFile('Lab/._Main.java', Buffer.from([0x00, 0x05, 0x16, 0x07]));
+    zip1.addFile(
+      'Lab/a/b/c/d/e/f/g/h/i /src/com/deep/Main.java',
+      Buffer.from(
+        `package com.deep;
+import java.nio.file.*;
+public class Main {
+  public static void main(String[] args) throws Exception {
+    System.out.println(Files.readString(Path.of("t1.csv")).trim());
+  }
+}
+`,
+        'utf-8'
+      )
+    );
+    outer.addFile('submissions/692115001DeepUser_101_201_Deep.zip', zip1.toBuffer());
+
+    // 2. Double-nested .zip inside a deep directory
+    const innerZip2 = new AdmZip();
+    innerZip2.addFile(
+      'project/src/Main.java',
+      Buffer.from(
+        `public class Main {
+  public static void main(String[] args) {
+    System.out.println("CSV_DATA_OK");
+  }
+}
+`,
+        'utf-8'
+      )
+    );
+    const zip2 = new AdmZip();
+    zip2.addFile('outer/sub/nested/inner.zip', innerZip2.toBuffer());
+    outer.addFile('submissions/692115002NestedZip_102_202_Archive.zip', zip2.toBuffer());
+
+    // 3. VS Code template boilerplate src/App.java + real code in deeper src/T1/Main.java with escaped backslash CSV path
+    const zip3 = new AdmZip();
+    zip3.addFile('ADTTutorial01/README.md', Buffer.from('readme', 'utf-8'));
+    zip3.addFile(
+      'ADTTutorial01/src/App.java',
+      Buffer.from(
+        `public class App {
+  public static void main(String[] args) throws Exception {
+    System.out.println("Hello, World!");
+  }
+}
+`,
+        'utf-8'
+      )
+    );
+    zip3.addFile(
+      'ADTTutorial01/src/T1/Main.java',
+      Buffer.from(
+        `package T1;
+import java.nio.file.*;
+public class Main {
+  public static void main(String[] args) throws Exception {
+    System.out.println(Files.readString(Path.of("src\\\\T1\\\\t1.csv")).trim());
+  }
+}
+`,
+        'utf-8'
+      )
+    );
+    zip3.addFile('ADTTutorial01/src/T1/t1.csv', Buffer.from('TAMPERED', 'utf-8'));
+    outer.addFile('submissions/692115003VsCode_103_203_ADTTutorial01.zip', zip3.toBuffer());
+
+    // 4. Student .java inside a folder named build/ + duplicate Main.java (backup vs src)
+    const zip4 = new AdmZip();
+    zip4.addFile('build/ignored.class', Buffer.from('classbytes', 'utf-8'));
+    zip4.addFile(
+      'backup/Main.java',
+      Buffer.from(
+        `public class Main {
+  public static void main(String[] args) {
+    System.out.println("OLD_BACKUP");
+  }
+}
+`,
+        'utf-8'
+      )
+    );
+    zip4.addFile(
+      'build/src/Main.java',
+      Buffer.from(
+        `public class Main {
+  public static void main(String[] args) {
+    System.out.println("CSV_DATA_OK");
+  }
+}
+`,
+        'utf-8'
+      )
+    );
+    outer.addFile('submissions/692115004BuildDup_104_204_Work.zip', zip4.toBuffer());
+
+    const form = new FormData();
+    form.append('name', 'Deep Zip Lab');
+    form.append('dueDate', new Date().toISOString());
+    form.append('maxScore', '10');
+    form.append('expectedOutput', 'CSV_DATA_OK');
+    form.append('authoritativeCsvName', 't1.csv');
+    form.append('cliArgs', '');
+    form.append('stdinInput', '');
+    form.append('timeoutMs', '5000');
+    form.append('normalizeWhitespace', 'true');
+    form.append('submissionZip', new Blob([outer.toBuffer()]), 'submissions.zip');
+    form.append('referenceCsv', new Blob([Buffer.from('CSV_DATA_OK\n', 'utf-8')]), 't1.csv');
+
+    const res = await fetch(`${baseUrl}/api/setup`, { method: 'POST', body: form });
+    expect(res.status).toBe(200);
+    const state = (await res.json()) as AppStatePayload;
+    const byId = Object.fromEntries(state.students.map((s) => [s.studentId, s]));
+
+    // 1. Deep multi-level folder + macOS ._ ignored
+    expect(byId['692115001'].javaFiles.some((f) => f.includes('._Main.java'))).toBe(false);
+    expect(byId['692115001'].selectedMainClass).toBe('com.deep.Main');
+    expect(byId['692115001'].status).toBe('CORRECT');
+    expect(byId['692115001'].score).toBe(10);
+
+    // 2. Double-nested .zip inside deep directory
+    expect(byId['692115002'].selectedMainClass).toBe('Main');
+    expect(byId['692115002'].status).toBe('CORRECT');
+    expect(byId['692115002'].score).toBe(10);
+
+    // 3. VS Code boilerplate App.java deprioritized in favor of T1.Main + escaped backslash CSV injected
+    expect(byId['692115003'].detectedMainClasses).toEqual(['T1.Main', 'App']);
+    expect(byId['692115003'].selectedMainClass).toBe('T1.Main');
+    expect(byId['692115003'].status).toBe('CORRECT');
+    expect(byId['692115003'].score).toBe(10);
+
+    // 4. .java inside build/ preserved, .class ignored, duplicate Main.java prefers src/Main.java without javac error
+    expect(byId['692115004'].status).toBe('CORRECT');
+    expect(byId['692115004'].score).toBe(10);
+  }, 30_000);
+});
