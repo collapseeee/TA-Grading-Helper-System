@@ -1,3 +1,5 @@
+export type AssignmentType = 'coding' | 'written';
+
 export type LatePenaltyTier = 'NONE' | 'WEEK_1' | 'OVER_WEEK_1';
 
 export type SubmittedAtSource = 'canvas_api' | 'file_mtime' | 'resubmit';
@@ -11,11 +13,14 @@ export type SubmissionStatus =
   | 'COMPILED'
   | 'CORRECT'
   | 'PENDING'
-  | 'REVIEWED';
+  | 'REVIEWED'
+  | 'MISSING';
 
 export interface AssignmentConfig {
   id: string;
   name: string;
+  courseName?: string;
+  assignmentType?: AssignmentType;
   dueDate: string;
   maxScore: number;
   expectedOutput: string;
@@ -25,7 +30,11 @@ export interface AssignmentConfig {
   stdinInput: string;
   timeoutMs: number;
   normalizeWhitespace: boolean;
+  answerKeyText?: string;
+  answerKeyFiles?: string[];
   canvasAssignmentUrl?: string;
+  canvasCourseId?: string;
+  canvasAssignmentId?: string;
   canvasSyncedAt?: string | null;
   createdAt: string;
   updatedAt: string;
@@ -56,6 +65,14 @@ export interface StudentSubmission {
   javaFiles: string[];
   csvFiles: string[];
   imageFiles: string[];
+  pdfFiles?: string[];
+  documentFiles?: string[];
+  submissionType?: string | null;
+  submittedText?: string | null;
+  submittedUrl?: string | null;
+  attempt?: number | null;
+  canvasGroupName?: string | null;
+  provenanceAvailable?: boolean;
   detectedMainClasses: string[];
   selectedMainClass: string | null;
   customStdin?: string | null;
@@ -71,6 +88,7 @@ export interface StudentSubmission {
 export interface AssignmentSummary {
   id: string;
   name: string;
+  courseName?: string;
   dueDate: string;
   maxScore: number;
   createdAt: string;
@@ -82,7 +100,26 @@ export interface AssignmentSummary {
 export interface CanvasTokenStatus {
   hasSavedToken: boolean;
   tokenHint: string | null;
+  canvasBaseUrl?: string | null;
   updatedAt: string | null;
+}
+
+export interface CanvasCourseSummary {
+  id: string;
+  name: string;
+  courseCode: string;
+  termName?: string | null;
+  roles: string[];
+}
+
+export interface CanvasAssignmentSummary {
+  id: string;
+  courseId: string;
+  name: string;
+  dueAt: string | null;
+  pointsPossible: number | null;
+  submissionTypes: string[];
+  htmlUrl: string;
 }
 
 export interface CanvasSyncSummary {
@@ -109,4 +146,5 @@ export type SidebarFilter =
   | 'reviewed'
   | 'correct'
   | 'triage'
+  | 'missing'
   | 'unchecked';

@@ -4,13 +4,23 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import multer from 'multer';
+import { pullCanvasAssignmentSubmissions } from './canvasPuller.js';
 import {
   CanvasSyncError,
+  fetchCanvasAssignmentDetail,
+  fetchCanvasAssignments,
+  fetchCanvasCourseName,
+  fetchCanvasCourses,
   fetchCanvasSubmissions,
   matchAndApplyCanvasSubmissions,
   parseCanvasAssignmentUrl,
+  parseCanvasBaseUrl,
 } from './canvasSync.js';
-import { applyLatePenalty, syncLateCommentNote } from './evaluator.js';
+import {
+  applyLatePenalty,
+  resolveLatePenaltyTier,
+  syncLateCommentNote,
+} from './evaluator.js';
 import {
   classifyStudentAssets,
   ingestCanvasSubmissionFiles,
@@ -22,6 +32,7 @@ import {
   deleteAssignmentData,
   deleteCanvasCredentials,
   ensureWorkspaceRoot,
+  getAnswerKeyDir,
   getAssignmentDir,
   getCanvasTokenStatus,
   getReferenceCsvPath,
@@ -33,6 +44,7 @@ import {
   readCanvasCredentials,
   readWorkspaceIndex,
   sortStudents,
+  updateCanvasBaseUrl,
   writeAssignment,
   writeCanvasCredentials,
   writeGrades,
@@ -41,6 +53,7 @@ import {
 import type {
   AppStatePayload,
   AssignmentConfig,
+  AssignmentType,
   CanvasSyncSummary,
   LatePenaltyTier,
   StudentSubmission,
@@ -74,7 +87,12 @@ const VALID_STATUSES = new Set<SubmissionStatus>([
   'CORRECT',
   'PENDING',
   'REVIEWED',
+  'MISSING',
 ]);
+
+function parseAssignmentType(raw: unknown): AssignmentType {
+  return String(raw || '').trim().toLowerCase() === 'written' ? 'written' : 'coding';
+}
 
 function slugify(name: string): string {
   const base = name
@@ -118,6 +136,60 @@ function resolveSafeChildPath(baseDir: string, relPath: string): string | null {
   return target;
 }
 
+const ALLOWED_ANSWER_KEY_EXTS = new Set(['.pdf', '.png', '.jpg', '.jpeg', '.webp', '.gif']);
+
+function sanitizeAnswerKeyFileName(rawName: string, index: number): string {
+  const leaf = path.posix.basename((rawName || '').replace(/\\/g, '/').trim());
+  const ext = path.posix.extname(leaf).toLowerCase();
+  const safeBase = leaf
+    .slice(0, leaf.length - ext.length)
+    .replace(/[\x00-\x1f<>:"|?*/\\]/g, '_')
+    .replace(/[\s.]+$/g, '');
+  const cleanExt = ALLOWED_ANSWER_KEY_EXTS.has(ext) ? ext : '';
+  if (!cleanExt) return '';
+  return `${safeBase || `key-${index + 1}`}${cleanExt}`;
+}
+
+async function saveAnswerKeyFiles(
+  assignmentId: string,
+  uploaded: Express.Multer.File[],
+  existing: string[] = []
+): Promise<string[]> {
+  if (uploaded.length === 0) return existing;
+  const keyDir = getAnswerKeyDir(assignmentId);
+  await fs.mkdir(keyDir, { recursive: true });
+
+  const result = [...existing];
+  const usedLower = new Set(result.map((f) => f.toLowerCase()));
+
+  for (let i = 0; i < uploaded.length; i++) {
+    const file = uploaded[i];
+    const sanitized = sanitizeAnswerKeyFileName(file.originalname, i);
+    if (!sanitized) {
+      throw new Error(
+        `Unsupported answer key file "${file.originalname}". Allowed formats: PDF, PNG, JPG, JPEG, WEBP, GIF.`
+      );
+    }
+
+    const ext = path.posix.extname(sanitized);
+    const stem = sanitized.slice(0, sanitized.length - ext.length);
+    let finalName = sanitized;
+    let suffix = 1;
+    while (usedLower.has(finalName.toLowerCase())) {
+      finalName = `${stem}-${suffix}${ext}`;
+      suffix++;
+    }
+    usedLower.add(finalName.toLowerCase());
+
+    const dest = resolveSafeChildPath(keyDir, finalName);
+    if (!dest) continue;
+    await fs.writeFile(dest, file.buffer);
+    result.push(finalName);
+  }
+
+  return result;
+}
+
 async function resolveTargetAssignmentId(req: Request): Promise<string | null> {
   const fromQuery = typeof req.query.assignmentId === 'string' ? req.query.assignmentId : null;
   const fromBody =
@@ -132,6 +204,84 @@ async function resolveTargetAssignmentId(req: Request): Promise<string | null> {
     return index.activeAssignmentId;
   }
   return index.assignmentIds[0] ?? null;
+}
+
+const courseBackfillAttempted = new Set<string>();
+
+async function backfillMissingCourseNames(): Promise<void> {
+  const index = await readWorkspaceIndex();
+  if (index.assignmentIds.length === 0) return;
+
+  const candidates: Array<{
+    config: AssignmentConfig;
+    baseUrl: string;
+    courseId: string;
+    cacheKey: string;
+  }> = [];
+
+  for (const id of index.assignmentIds) {
+    const config = await readAssignment(id);
+    if (!config || config.courseName?.trim()) continue;
+    if (!config.canvasAssignmentUrl && !config.canvasCourseId) continue;
+
+    candidates.push({ config, baseUrl: '', courseId: '', cacheKey: '' });
+  }
+
+  if (candidates.length === 0) return;
+
+  const creds = await readCanvasCredentials();
+  if (!creds) return;
+
+  const resolved: typeof candidates = [];
+  for (const item of candidates) {
+    let baseUrl = '';
+    let courseId = '';
+    try {
+      if (item.config.canvasAssignmentUrl) {
+        const parsed = parseCanvasAssignmentUrl(item.config.canvasAssignmentUrl);
+        baseUrl = parsed.baseUrl;
+        courseId = parsed.courseId;
+      } else if (item.config.canvasCourseId && creds.canvasBaseUrl) {
+        baseUrl = parseCanvasBaseUrl(creds.canvasBaseUrl);
+        courseId = item.config.canvasCourseId;
+      }
+    } catch {
+      continue;
+    }
+
+    if (!baseUrl || !courseId) continue;
+    const cacheKey = `${item.config.id}|${baseUrl}|${courseId}`;
+    if (courseBackfillAttempted.has(cacheKey)) continue;
+
+    resolved.push({ config: item.config, baseUrl, courseId, cacheKey });
+  }
+
+  if (resolved.length === 0) return;
+
+  const courseLookups = new Map<string, Promise<string | null>>();
+  for (const item of resolved) {
+    const lookupKey = `${item.baseUrl}|${item.courseId}`;
+    if (!courseLookups.has(lookupKey)) {
+      courseLookups.set(
+        lookupKey,
+        fetchCanvasCourseName({
+          baseUrl: item.baseUrl,
+          courseId: item.courseId,
+          apiToken: creds.apiToken,
+        })
+      );
+    }
+  }
+
+  for (const item of resolved) {
+    courseBackfillAttempted.add(item.cacheKey);
+    const lookupKey = `${item.baseUrl}|${item.courseId}`;
+    const courseName = await courseLookups.get(lookupKey)!;
+    if (courseName) {
+      item.config.courseName = courseName;
+      await writeAssignment(item.config);
+    }
+  }
 }
 
 async function buildAppState(
@@ -189,15 +339,138 @@ app.get('/api/canvas/credentials', async (_req: Request, res: Response) => {
 
 app.put('/api/canvas/credentials', async (req: Request, res: Response) => {
   try {
-    const body = req.body as { apiToken?: unknown };
-    if (typeof body.apiToken !== 'string' || !body.apiToken.trim()) {
+    const body = req.body as { apiToken?: unknown; canvasBaseUrl?: unknown };
+    const providedToken = typeof body.apiToken === 'string' ? body.apiToken.trim() : '';
+
+    let normalizedBaseUrl: string | undefined;
+    if (typeof body.canvasBaseUrl === 'string' && body.canvasBaseUrl.trim()) {
+      normalizedBaseUrl = parseCanvasBaseUrl(body.canvasBaseUrl);
+    }
+
+    if (!providedToken) {
+      const existing = await readCanvasCredentials();
+      if (existing && normalizedBaseUrl) {
+        await updateCanvasBaseUrl(normalizedBaseUrl);
+        courseBackfillAttempted.clear();
+        res.json(await getCanvasTokenStatus());
+        return;
+      }
       res.status(400).json({ error: 'Canvas personal access token is required.' });
       return;
     }
-    const status = await writeCanvasCredentials(body.apiToken);
+
+    const status = await writeCanvasCredentials(providedToken, normalizedBaseUrl);
+    courseBackfillAttempted.clear();
     res.json(status);
-  } catch {
+  } catch (err) {
+    if (err instanceof CanvasSyncError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
     res.status(500).json({ error: 'Failed to save Canvas credentials.' });
+  }
+});
+
+app.get('/api/canvas/courses', async (req: Request, res: Response) => {
+  try {
+    const creds = await readCanvasCredentials();
+    if (!creds) {
+      res.status(400).json({ error: 'Save your Mango Canvas token first to load courses.' });
+      return;
+    }
+    const tokenStatus = creds.canvasBaseUrl ? null : await getCanvasTokenStatus();
+    const rawBaseUrl =
+      typeof req.query.baseUrl === 'string' && req.query.baseUrl.trim()
+        ? req.query.baseUrl
+        : creds.canvasBaseUrl || tokenStatus?.canvasBaseUrl || '';
+    if (!rawBaseUrl) {
+      res.status(400).json({
+        error: 'Mango Canvas Host URL is required (e.g. https://mango-cmu.instructure.com).',
+      });
+      return;
+    }
+    const baseUrl = parseCanvasBaseUrl(rawBaseUrl);
+    const courses = await fetchCanvasCourses({ baseUrl, apiToken: creds.apiToken });
+    await updateCanvasBaseUrl(baseUrl);
+    res.json({ courses, baseUrl });
+  } catch (err) {
+    if (err instanceof CanvasSyncError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+    res.status(500).json({ error: 'Failed to load courses from Mango Canvas.' });
+  }
+});
+
+app.get('/api/canvas/courses/:courseId/assignments', async (req: Request, res: Response) => {
+  try {
+    const creds = await readCanvasCredentials();
+    if (!creds) {
+      res.status(400).json({ error: 'Save your Mango Canvas token first to load assignments.' });
+      return;
+    }
+    const tokenStatus = creds.canvasBaseUrl ? null : await getCanvasTokenStatus();
+    const rawBaseUrl =
+      typeof req.query.baseUrl === 'string' && req.query.baseUrl.trim()
+        ? req.query.baseUrl
+        : creds.canvasBaseUrl || tokenStatus?.canvasBaseUrl || '';
+    if (!rawBaseUrl) {
+      res.status(400).json({
+        error: 'Mango Canvas Host URL is required (e.g. https://mango-cmu.instructure.com).',
+      });
+      return;
+    }
+    const baseUrl = parseCanvasBaseUrl(rawBaseUrl);
+    const courseId = String(req.params.courseId);
+    const assignments = await fetchCanvasAssignments({
+      baseUrl,
+      courseId,
+      apiToken: creds.apiToken,
+    });
+    res.json({ assignments });
+  } catch (err) {
+    if (err instanceof CanvasSyncError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+    res.status(500).json({ error: 'Failed to load assignments from Mango Canvas.' });
+  }
+});
+
+app.get('/api/canvas/assignment-meta', async (req: Request, res: Response) => {
+  try {
+    const creds = await readCanvasCredentials();
+    if (!creds) {
+      res.status(400).json({ error: 'Save your Mango Canvas token first.' });
+      return;
+    }
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
+    const parsed = parseCanvasAssignmentUrl(rawUrl);
+    const [detail, courseName] = await Promise.all([
+      fetchCanvasAssignmentDetail({
+        baseUrl: parsed.baseUrl,
+        courseId: parsed.courseId,
+        canvasAssignmentId: parsed.canvasAssignmentId,
+        apiToken: creds.apiToken,
+      }),
+      fetchCanvasCourseName({
+        baseUrl: parsed.baseUrl,
+        courseId: parsed.courseId,
+        apiToken: creds.apiToken,
+      }),
+    ]);
+    await updateCanvasBaseUrl(parsed.baseUrl);
+    res.json({
+      ...detail,
+      normalizedUrl: parsed.normalizedUrl,
+      ...(courseName ? { courseName } : {}),
+    });
+  } catch (err) {
+    if (err instanceof CanvasSyncError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+    res.status(500).json({ error: 'Failed to fetch assignment details from Mango Canvas.' });
   }
 });
 
@@ -212,6 +485,7 @@ app.delete('/api/canvas/credentials', async (_req: Request, res: Response) => {
 
 app.get('/api/state', async (req: Request, res: Response) => {
   try {
+    await backfillMissingCourseNames();
     const requestedId =
       typeof req.query.assignmentId === 'string' ? req.query.assignmentId : null;
     const state = await buildAppState(requestedId);
@@ -276,6 +550,10 @@ app.patch('/api/assignments/:id', async (req: Request, res: Response) => {
     if (typeof body.name === 'string' && body.name.trim()) {
       assignment.name = body.name.trim();
     }
+    if (typeof body.courseName === 'string') {
+      const trimmedCourse = body.courseName.trim();
+      assignment.courseName = trimmedCourse || undefined;
+    }
     if (typeof body.dueDate === 'string' && body.dueDate.trim()) {
       assignment.dueDate = body.dueDate.trim();
     }
@@ -310,14 +588,17 @@ app.patch('/api/assignments/:id', async (req: Request, res: Response) => {
     if (typeof body.normalizeWhitespace === 'boolean') {
       assignment.normalizeWhitespace = body.normalizeWhitespace;
     }
+    if (typeof body.answerKeyText === 'string') {
+      assignment.answerKeyText = body.answerKeyText;
+    }
 
     assignment.updatedAt = new Date().toISOString();
     await writeAssignment(assignment);
 
     const grades = await loadAndEnforceGrades(id);
-    if (body.rerunAll === true) {
+    if (body.rerunAll === true && assignment.assignmentType !== 'written') {
       const runnable = Object.values(grades).filter(
-        (s) => s.status !== 'FIXING' && s.status !== 'ZERO_LATE'
+        (s) => s.status !== 'FIXING' && s.status !== 'ZERO_LATE' && s.status !== 'MISSING'
       );
       await compileAndEvaluateAll(id, runnable, assignment);
       await writeGrades(id, grades);
@@ -330,6 +611,62 @@ app.patch('/api/assignments/:id', async (req: Request, res: Response) => {
   }
 });
 
+app.post(
+  '/api/assignments/:id/answer-key',
+  upload.array('answerKeyFiles', 20),
+  async (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id);
+      const assignment = await readAssignment(id);
+      if (!assignment) {
+        res.status(404).json({ error: 'Assignment not found.' });
+        return;
+      }
+
+      const keyDir = getAnswerKeyDir(id);
+      let currentFiles = [...(assignment.answerKeyFiles ?? [])];
+
+      if (typeof req.body.removeFiles === 'string' && req.body.removeFiles.trim()) {
+        let toRemove: string[] = [];
+        try {
+          const parsed = JSON.parse(req.body.removeFiles);
+          if (Array.isArray(parsed)) {
+            toRemove = parsed.map((v) => String(v));
+          }
+        } catch {
+          res.status(400).json({ error: 'Invalid removeFiles payload.' });
+          return;
+        }
+        const removeSet = new Set(toRemove);
+        for (const targetName of removeSet) {
+          const safeTarget = resolveSafeChildPath(keyDir, targetName);
+          if (safeTarget) {
+            await fs.rm(safeTarget, { force: true }).catch(() => {});
+          }
+        }
+        currentFiles = currentFiles.filter((f) => !removeSet.has(f));
+      }
+
+      const uploaded = (req.files as Express.Multer.File[]) ?? [];
+      if (uploaded.length > 0) {
+        currentFiles = await saveAnswerKeyFiles(id, uploaded, currentFiles);
+      }
+
+      if (typeof req.body.answerKeyText === 'string') {
+        assignment.answerKeyText = req.body.answerKeyText;
+      }
+      assignment.answerKeyFiles = currentFiles;
+      assignment.updatedAt = new Date().toISOString();
+      await writeAssignment(assignment);
+
+      const state = await buildAppState(id);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  }
+);
+
 app.post('/api/assignments/:id/rerun-all', async (req: Request, res: Response) => {
   try {
     const id = String(req.params.id);
@@ -339,11 +676,13 @@ app.post('/api/assignments/:id/rerun-all', async (req: Request, res: Response) =
       return;
     }
     const grades = await loadAndEnforceGrades(id);
-    const runnable = Object.values(grades).filter(
-      (s) => s.status !== 'FIXING' && s.status !== 'ZERO_LATE'
-    );
-    await compileAndEvaluateAll(id, runnable, assignment);
-    await writeGrades(id, grades);
+    if (assignment.assignmentType !== 'written') {
+      const runnable = Object.values(grades).filter(
+        (s) => s.status !== 'FIXING' && s.status !== 'ZERO_LATE' && s.status !== 'MISSING'
+      );
+      await compileAndEvaluateAll(id, runnable, assignment);
+      await writeGrades(id, grades);
+    }
 
     const state = await buildAppState(id);
     res.json(state);
@@ -393,7 +732,9 @@ app.post('/api/assignments/:id/sync-canvas', async (req: Request, res: Response)
     });
 
     if (providedToken && body.saveToken !== false) {
-      await writeCanvasCredentials(providedToken);
+      await writeCanvasCredentials(providedToken, parsed.baseUrl);
+    } else {
+      await updateCanvasBaseUrl(parsed.baseUrl);
     }
 
     const summary = await mutateGrades<CanvasSyncSummary>(id, (grades) => {
@@ -402,6 +743,18 @@ app.post('/api/assignments/:id/sync-canvas', async (req: Request, res: Response)
     });
 
     assignment.canvasAssignmentUrl = parsed.normalizedUrl;
+    assignment.canvasCourseId = parsed.courseId;
+    assignment.canvasAssignmentId = parsed.canvasAssignmentId;
+    if (!assignment.courseName) {
+      const fetchedCourseName = await fetchCanvasCourseName({
+        baseUrl: parsed.baseUrl,
+        courseId: parsed.courseId,
+        apiToken: effectiveToken,
+      });
+      if (fetchedCourseName) {
+        assignment.courseName = fetchedCourseName;
+      }
+    }
     assignment.canvasSyncedAt = summary.syncedAt;
     assignment.updatedAt = summary.syncedAt;
     await writeAssignment(assignment);
@@ -423,6 +776,7 @@ app.post(
     { name: 'submissionZip', maxCount: 1 },
     { name: 'submissionFiles', maxCount: 5000 },
     { name: 'referenceCsv', maxCount: 1 },
+    { name: 'answerKeyFiles', maxCount: 20 },
   ]),
   async (req: Request, res: Response) => {
     try {
@@ -430,6 +784,7 @@ app.post(
       const submissionZip = files?.submissionZip?.[0];
       const submissionFiles = files?.submissionFiles ?? [];
       const referenceCsv = files?.referenceCsv?.[0];
+      const uploadedAnswerKeyFiles = files?.answerKeyFiles ?? [];
 
       if (!submissionZip && submissionFiles.length === 0) {
         res.status(400).json({
@@ -471,18 +826,28 @@ app.post(
         await fs.writeFile(getReferenceCsvPath(id), referenceCsv.buffer);
       }
 
+      const assignmentType = parseAssignmentType(req.body.assignmentType);
+      const answerKeyFiles = await saveAnswerKeyFiles(id, uploadedAnswerKeyFiles);
+      const answerKeyText =
+        typeof req.body.answerKeyText === 'string' ? req.body.answerKeyText : '';
+      const rawCourseName =
+        typeof req.body.courseName === 'string' ? req.body.courseName.trim() : '';
       const assignment: AssignmentConfig = {
         id,
         name,
+        ...(rawCourseName ? { courseName: rawCourseName } : {}),
+        assignmentType,
         dueDate,
         maxScore,
-        expectedOutput: String(req.body.expectedOutput ?? ''),
-        authoritativeCsvName,
-        hasReferenceCsv,
-        cliArgs: parseCliArgs(req.body.cliArgs),
-        stdinInput: String(req.body.stdinInput ?? ''),
+        expectedOutput: assignmentType === 'written' ? '' : String(req.body.expectedOutput ?? ''),
+        authoritativeCsvName: assignmentType === 'written' ? '' : authoritativeCsvName,
+        hasReferenceCsv: assignmentType === 'written' ? false : hasReferenceCsv,
+        cliArgs: assignmentType === 'written' ? [] : parseCliArgs(req.body.cliArgs),
+        stdinInput: assignmentType === 'written' ? '' : String(req.body.stdinInput ?? ''),
         timeoutMs: Number.isFinite(timeoutMs) && timeoutMs >= 100 ? timeoutMs : 5000,
         normalizeWhitespace,
+        ...(answerKeyText.trim() ? { answerKeyText } : {}),
+        ...(answerKeyFiles.length > 0 ? { answerKeyFiles } : {}),
         createdAt: now,
         updatedAt: now,
       };
@@ -524,7 +889,15 @@ app.post(
             }))
           );
 
-      await compileAndEvaluateAll(id, Object.values(students), assignment);
+      if (assignmentType === 'written') {
+        for (const student of Object.values(students)) {
+          student.latePenaltyTier = resolveLatePenaltyTier(student, assignment.dueDate);
+          student.status = 'PENDING';
+          student.score = null;
+        }
+      } else {
+        await compileAndEvaluateAll(id, Object.values(students), assignment);
+      }
 
       let canvasSyncWarning: string | undefined;
       const rawCanvasUrl =
@@ -535,9 +908,12 @@ app.post(
         try {
           const parsedCanvasUrl = parseCanvasAssignmentUrl(rawCanvasUrl);
           assignment.canvasAssignmentUrl = parsedCanvasUrl.normalizedUrl;
+          assignment.canvasCourseId = parsedCanvasUrl.courseId;
+          assignment.canvasAssignmentId = parsedCanvasUrl.canvasAssignmentId;
 
           const savedCreds = await readCanvasCredentials();
           if (savedCreds) {
+            await updateCanvasBaseUrl(parsedCanvasUrl.baseUrl);
             const remoteSubmissions = await fetchCanvasSubmissions({
               baseUrl: parsedCanvasUrl.baseUrl,
               courseId: parsedCanvasUrl.courseId,
@@ -550,6 +926,16 @@ app.post(
               assignment
             );
             assignment.canvasSyncedAt = syncSummary.syncedAt;
+            if (!assignment.courseName) {
+              const fetchedCourseName = await fetchCanvasCourseName({
+                baseUrl: parsedCanvasUrl.baseUrl,
+                courseId: parsedCanvasUrl.courseId,
+                apiToken: savedCreds.apiToken,
+              });
+              if (fetchedCourseName) {
+                assignment.courseName = fetchedCourseName;
+              }
+            }
           }
         } catch (err) {
           canvasSyncWarning =
@@ -571,6 +957,161 @@ app.post(
       res.json(state);
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
+    }
+  }
+);
+
+app.post(
+  '/api/setup/canvas',
+  upload.fields([
+    { name: 'referenceCsv', maxCount: 1 },
+    { name: 'answerKeyFiles', maxCount: 20 },
+  ]),
+  async (req: Request, res: Response) => {
+    let createdAssignmentDir: string | null = null;
+    try {
+      const canvasAssignmentUrl = String(req.body.canvasAssignmentUrl || '').trim();
+      if (!canvasAssignmentUrl) {
+        res.status(400).json({ error: 'Mango Canvas assignment URL is required.' });
+        return;
+      }
+
+      const providedToken = typeof req.body.apiToken === 'string' ? req.body.apiToken.trim() : '';
+      const savedCreds = providedToken ? null : await readCanvasCredentials();
+      const effectiveToken = providedToken || savedCreds?.apiToken || '';
+      if (!effectiveToken) {
+        res.status(400).json({
+          error:
+            'No saved Mango Canvas token. Save your token first or paste it to pull submissions.',
+        });
+        return;
+      }
+
+      const parsedUrl = parseCanvasAssignmentUrl(canvasAssignmentUrl);
+      const name = String(req.body.name || '').trim();
+      if (!name) {
+        res.status(400).json({ error: 'Assignment name is required.' });
+        return;
+      }
+
+      const dueDate = String(req.body.dueDate || new Date().toISOString());
+      const maxScore = Number(req.body.maxScore ?? 10);
+      if (!Number.isFinite(maxScore) || maxScore <= 0) {
+        res.status(400).json({ error: 'maxScore must be a positive number.' });
+        return;
+      }
+
+      const assignmentType = parseAssignmentType(req.body.assignmentType);
+      const timeoutMs = Number(req.body.timeoutMs ?? 5000);
+      const normalizeWhitespace =
+        req.body.normalizeWhitespace === undefined
+          ? true
+          : req.body.normalizeWhitespace === true || req.body.normalizeWhitespace === 'true';
+
+      const id = slugify(name);
+      const now = new Date().toISOString();
+      const assignmentDir = getAssignmentDir(id);
+      createdAssignmentDir = assignmentDir;
+      await fs.mkdir(assignmentDir, { recursive: true });
+
+      const files = req.files as Record<string, Express.Multer.File[]> | undefined;
+      const referenceCsv = files?.referenceCsv?.[0];
+      const uploadedAnswerKeyFiles = files?.answerKeyFiles ?? [];
+      const hasReferenceCsv = assignmentType === 'coding' && Boolean(referenceCsv);
+      const authoritativeCsvName =
+        assignmentType === 'written'
+          ? ''
+          : String(req.body.authoritativeCsvName || referenceCsv?.originalname || '').trim();
+
+      if (referenceCsv && assignmentType === 'coding') {
+        await fs.writeFile(getReferenceCsvPath(id), referenceCsv.buffer);
+      }
+
+      const pullResult = await pullCanvasAssignmentSubmissions({
+        assignmentId: id,
+        baseUrl: parsedUrl.baseUrl,
+        courseId: parsedUrl.courseId,
+        canvasAssignmentId: parsedUrl.canvasAssignmentId,
+        apiToken: effectiveToken,
+        assignmentType,
+        dueDate,
+      });
+
+      const saveToken = req.body.saveToken !== false && req.body.saveToken !== 'false';
+      if (providedToken && saveToken) {
+        await writeCanvasCredentials(providedToken, parsedUrl.baseUrl);
+      } else {
+        await updateCanvasBaseUrl(parsedUrl.baseUrl);
+      }
+
+      const answerKeyFiles = await saveAnswerKeyFiles(id, uploadedAnswerKeyFiles);
+      const answerKeyText =
+        typeof req.body.answerKeyText === 'string' ? req.body.answerKeyText : '';
+      let courseName =
+        typeof req.body.courseName === 'string' ? req.body.courseName.trim() : '';
+      if (!courseName) {
+        const fetchedCourseName = await fetchCanvasCourseName({
+          baseUrl: parsedUrl.baseUrl,
+          courseId: parsedUrl.courseId,
+          apiToken: effectiveToken,
+        });
+        if (fetchedCourseName) {
+          courseName = fetchedCourseName;
+        }
+      }
+
+      const assignment: AssignmentConfig = {
+        id,
+        name,
+        ...(courseName ? { courseName } : {}),
+        assignmentType,
+        dueDate,
+        maxScore,
+        expectedOutput: assignmentType === 'written' ? '' : String(req.body.expectedOutput ?? ''),
+        authoritativeCsvName,
+        hasReferenceCsv,
+        cliArgs: assignmentType === 'written' ? [] : parseCliArgs(req.body.cliArgs),
+        stdinInput: assignmentType === 'written' ? '' : String(req.body.stdinInput ?? ''),
+        timeoutMs: Number.isFinite(timeoutMs) && timeoutMs >= 100 ? timeoutMs : 5000,
+        normalizeWhitespace,
+        ...(answerKeyText.trim() ? { answerKeyText } : {}),
+        ...(answerKeyFiles.length > 0 ? { answerKeyFiles } : {}),
+        canvasAssignmentUrl: parsedUrl.normalizedUrl,
+        canvasCourseId: parsedUrl.courseId,
+        canvasAssignmentId: parsedUrl.canvasAssignmentId,
+        canvasSyncedAt: new Date().toISOString(),
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      if (assignmentType === 'coding') {
+        const runnable = Object.values(pullResult.students).filter(
+          (s) => s.status !== 'MISSING'
+        );
+        await compileAndEvaluateAll(id, runnable, assignment);
+      }
+
+      await writeAssignment(assignment);
+      await writeGrades(id, pullResult.students);
+
+      const index = await readWorkspaceIndex();
+      index.assignmentIds = [id, ...index.assignmentIds.filter((existing) => existing !== id)];
+      index.activeAssignmentId = id;
+      await writeWorkspaceIndex(index);
+
+      const pullWarning =
+        pullResult.warnings.length > 0 ? pullResult.warnings.slice(0, 3).join(' | ') : undefined;
+      const state = await buildAppState(id, undefined, pullWarning);
+      res.json(state);
+    } catch (err) {
+      if (createdAssignmentDir) {
+        await fs.rm(createdAssignmentDir, { recursive: true, force: true }).catch(() => {});
+      }
+      if (err instanceof CanvasSyncError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to create assignment from Mango Canvas.' });
     }
   }
 );
@@ -830,12 +1371,20 @@ app.post(
         student.javaFiles = assets.javaFiles;
         student.csvFiles = assets.csvFiles;
         student.imageFiles = assets.imageFiles;
+        student.pdfFiles = assets.pdfFiles;
+        student.documentFiles = assets.documentFiles;
         student.submittedAt = new Date().toISOString();
         student.submittedAtSource = 'resubmit';
         student.resubmissionDeadline = null;
         student.selectedMainClass = null;
 
-        await compileAndEvaluateStudent(assignmentId, student, assignment);
+        if (assignment.assignmentType === 'written') {
+          student.status = 'PENDING';
+          student.score = null;
+          student.updatedAt = new Date().toISOString();
+        } else {
+          await compileAndEvaluateStudent(assignmentId, student, assignment);
+        }
         return { result: { student, rejectedLate: false } };
       });
 
@@ -958,6 +1507,23 @@ app.patch('/api/students/:id/grade', async (req: Request, res: Response) => {
   } catch (err) {
     res.status(500).json({ error: (err as Error).message });
   }
+});
+
+// Serve static assignment answer key files (PDFs, images)
+app.use('/files/:assignmentId/answer-key', async (req: Request, res: Response) => {
+  const assignmentId = String(req.params.assignmentId);
+  const relPath = decodeURIComponent(req.path.replace(/^\/+/, ''));
+  const keyDir = getAnswerKeyDir(assignmentId);
+  const fullPath = resolveSafeChildPath(keyDir, relPath);
+  if (!fullPath) {
+    res.status(400).json({ error: 'Invalid file path.' });
+    return;
+  }
+  res.sendFile(fullPath, (err) => {
+    if (err && !res.headersSent) {
+      res.status(404).json({ error: 'File not found.' });
+    }
+  });
 });
 
 // Serve static student artifacts (screenshots, etc.) scoped to assignmentId

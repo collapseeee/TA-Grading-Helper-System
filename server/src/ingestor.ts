@@ -54,6 +54,7 @@ const IGNORED_FILENAMES = new Set(['.ds_store', 'thumbs.db']);
 const IGNORED_EXTENSIONS = new Set(['.class', '.jar']);
 
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+const DOCUMENT_EXTENSIONS = new Set(['.txt', '.md', '.docx', '.pptx', '.xlsx', '.rtf', '.heic']);
 
 export interface ParsedCanvasEntry {
   studentId: string;
@@ -217,7 +218,7 @@ export function parseCanvasEntryPath(relPath: string): ParsedCanvasEntry | null 
   return null;
 }
 
-async function writeSafeFile(baseDir: string, relPath: string, content: Buffer): Promise<void> {
+export async function writeSafeFile(baseDir: string, relPath: string, content: Buffer): Promise<void> {
   const safeRel = sanitizeSafeRelativePath(relPath);
   if (!safeRel || isIgnoredPath(safeRel)) return;
 
@@ -399,7 +400,7 @@ async function extractWithUnrar(
   }
 }
 
-async function extractArchiveBufferRecursively(
+export async function extractArchiveBufferRecursively(
   archiveBuffer: Buffer,
   destDir: string,
   fileNameHint = 'archive.zip',
@@ -601,6 +602,8 @@ export async function classifyStudentAssets(rawDir: string): Promise<{
   javaFiles: string[];
   csvFiles: string[];
   imageFiles: string[];
+  pdfFiles: string[];
+  documentFiles: string[];
 }> {
   const allFiles = (await collectFilesRecursive(rawDir))
     .map((f) => f.replace(/\\/g, '/'))
@@ -610,6 +613,8 @@ export async function classifyStudentAssets(rawDir: string): Promise<{
   const javaFiles: string[] = [];
   const csvFiles: string[] = [];
   const imageFiles: string[] = [];
+  const pdfFiles: string[] = [];
+  const documentFiles: string[] = [];
 
   for (const rel of allFiles) {
     const ext = path.posix.extname(rel).toLowerCase();
@@ -619,10 +624,14 @@ export async function classifyStudentAssets(rawDir: string): Promise<{
       csvFiles.push(rel);
     } else if (IMAGE_EXTENSIONS.has(ext)) {
       imageFiles.push(rel);
+    } else if (ext === '.pdf') {
+      pdfFiles.push(rel);
+    } else if (DOCUMENT_EXTENSIONS.has(ext)) {
+      documentFiles.push(rel);
     }
   }
 
-  return { javaFiles, csvFiles, imageFiles };
+  return { javaFiles, csvFiles, imageFiles, pdfFiles, documentFiles };
 }
 
 /**
@@ -765,6 +774,8 @@ export async function ingestSubmissionEntries(
     student.javaFiles = assets.javaFiles;
     student.csvFiles = assets.csvFiles;
     student.imageFiles = assets.imageFiles;
+    student.pdfFiles = assets.pdfFiles;
+    student.documentFiles = assets.documentFiles;
   }
 
   return { students, unparsedFiles };
@@ -800,7 +811,13 @@ export async function ingestStudentResubmission(
   assignmentId: string,
   studentId: string,
   files: UploadedRawFile[]
-): Promise<{ javaFiles: string[]; csvFiles: string[]; imageFiles: string[] }> {
+): Promise<{
+  javaFiles: string[];
+  csvFiles: string[];
+  imageFiles: string[];
+  pdfFiles: string[];
+  documentFiles: string[];
+}> {
   const rawDir = getStudentRawDir(assignmentId, studentId);
   await fs.rm(rawDir, { recursive: true, force: true });
   await fs.mkdir(rawDir, { recursive: true });

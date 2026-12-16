@@ -14,6 +14,10 @@ const mockApi = vi.hoisted(() => ({
     (assignmentId: string, studentId: string, relPath: string) =>
       `/files/${assignmentId}/students/${studentId}/${relPath}`
   ),
+  getAnswerKeyFileUrl: vi.fn(
+    (assignmentId: string, fileName: string) =>
+      `/files/${assignmentId}/answer-key/${encodeURIComponent(fileName)}`
+  ),
 }));
 
 vi.mock('../../api/client', () => mockApi);
@@ -468,5 +472,134 @@ describe('GradingWorkspace per-student display and save isolation', () => {
 
     expect(wrapper.find('[data-testid="student-submitted-at"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="sync-canvas-time-btn"]').exists()).toBe(true);
+  });
+
+  it('renders WrittenViewer with PDF, rotatable handwriting images, Canvas text entry, and MISSING state for written assignments', async () => {
+    const writtenAssignment: AssignmentConfig = {
+      ...ASSIGNMENT,
+      id: 'written-1',
+      name: 'Handwriting Exercise 1',
+      assignmentType: 'written',
+      expectedOutput: '',
+      answerKeyText: 'Step 1: Apply Bayes theorem\nStep 2: P(A|B) = 0.75',
+      answerKeyFiles: ['key-solution.pdf', 'key-diagram.png'],
+    };
+
+    const studentFiles = makeStudent({
+      studentId: '692115020',
+      studentName: 'Handwriter',
+      status: 'PENDING',
+      javaFiles: [],
+      imageFiles: ['page1.jpg'],
+      pdfFiles: ['solutions.pdf'],
+      submittedAt: '2026-12-09T10:00:00.000Z',
+      submittedAtSource: 'canvas_api',
+      execution: null,
+    });
+
+    const studentText = makeStudent({
+      studentId: '692115021',
+      studentName: 'TextSubmitter',
+      status: 'PENDING',
+      javaFiles: [],
+      imageFiles: [],
+      pdfFiles: [],
+      submittedText: 'Written explanation line 1',
+      execution: null,
+    });
+
+    const studentMissing = makeStudent({
+      studentId: '692115022',
+      studentName: 'NoSubmit',
+      status: 'MISSING',
+      javaFiles: [],
+      imageFiles: [],
+      pdfFiles: [],
+      execution: null,
+    });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: writtenAssignment,
+        students: [studentFiles, studentText, studentMissing],
+        selectedStudentId: '692115020',
+      },
+    });
+    await flushPromises();
+
+    // WrittenViewer renders with side-by-side Answer Key pane and Java Re-run / Expected Outcome diff are hidden
+    expect(wrapper.find('[data-testid="written-viewer"]').exists()).toBe(true);
+    expect(wrapper.text()).not.toContain('Expected Outcome');
+    expect(wrapper.text()).not.toContain('Re-run');
+
+    expect(wrapper.find('[data-testid="student-answer-pane"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="answer-key-pane"]').exists()).toBe(true);
+    // Student Answer must appear on the left/first, Answer Key on the right/second
+    const sectionTestIds = wrapper
+      .findAll('[data-testid="written-viewer"] section')
+      .map((s) => s.attributes('data-testid'));
+    expect(sectionTestIds).toEqual(['student-answer-pane', 'answer-key-pane']);
+    // Key Text AND first uploaded key file render simultaneously on initial mount alongside Student Answer
+    expect(wrapper.get('[data-testid="answer-key-text"]').text()).toContain(
+      'Step 1: Apply Bayes theorem'
+    );
+    expect(wrapper.get('[data-testid="answer-key-pdf-frame"]').attributes('src')).toBe(
+      '/files/written-1/answer-key/key-solution.pdf'
+    );
+    expect(wrapper.get('[data-testid="written-pdf-frame"]').attributes('src')).toBe(
+      '/files/written-1/students/692115020/solutions.pdf'
+    );
+
+    // Switching key file tab renders image while keeping Key Text visible
+    const keyImgTab = wrapper
+      .findAll('[data-testid="answer-key-pane"] button')
+      .find((b) => b.text().includes('key-diagram.png'));
+    await keyImgTab!.trigger('click');
+    expect(wrapper.get('[data-testid="answer-key-image"]').attributes('src')).toBe(
+      '/files/written-1/answer-key/key-diagram.png'
+    );
+    expect(wrapper.get('[data-testid="answer-key-text"]').text()).toContain(
+      'Step 1: Apply Bayes theorem'
+    );
+
+    // Toggle split layout mode (Side-by-Side <-> Top / Bottom)
+    const layoutBtn = wrapper.get('[data-testid="toggle-key-layout-btn"]');
+    expect(layoutBtn.text()).toContain('Side-by-Side');
+    await layoutBtn.trigger('click');
+    expect(layoutBtn.text()).toContain('Top / Bottom');
+    await layoutBtn.trigger('click');
+    expect(layoutBtn.text()).toContain('Side-by-Side');
+
+    // Toggle Answer Key visibility
+    await wrapper.get('[data-testid="toggle-answer-key-btn"]').trigger('click');
+    expect(wrapper.find('[data-testid="answer-key-pane"]').exists()).toBe(false);
+    await wrapper.get('[data-testid="toggle-answer-key-btn"]').trigger('click');
+    expect(wrapper.find('[data-testid="answer-key-pane"]').exists()).toBe(true);
+
+    // Edit Key emits open-settings
+    await wrapper.get('[data-testid="edit-answer-key-btn"]').trigger('click');
+    expect(wrapper.emitted('open-settings')).toBeTruthy();
+
+    // Switch to handwriting image tab & test rotation button
+    const imgTab = wrapper.findAll('button').find((b) => b.text().includes('page1.jpg'));
+    await imgTab!.trigger('click');
+    await flushPromises();
+
+    await wrapper.get('[data-testid="rotate-right-btn"]').trigger('click');
+    expect(wrapper.get('[data-testid="written-image"]').attributes('style')).toContain(
+      'rotate(90deg)'
+    );
+
+    // Text submission renders safely
+    await wrapper.setProps({ selectedStudentId: '692115021' });
+    await flushPromises();
+    expect(wrapper.get('[data-testid="written-canvas-text"]').text()).toContain(
+      'Written explanation line 1'
+    );
+
+    // MISSING submission shows empty/missing notice
+    await wrapper.setProps({ selectedStudentId: '692115022' });
+    await flushPromises();
+    expect(wrapper.find('[data-testid="written-missing-state"]').exists()).toBe(true);
   });
 });

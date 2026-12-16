@@ -11,7 +11,12 @@ import {
 const props = defineProps<{
   modelValue: string;
   compact?: boolean;
+  direction?: 'future' | 'past';
 }>();
+
+const dayOffsets = computed(() =>
+  props.direction === 'past' ? [-1, -2, -3, -7] : [1, 2, 3]
+);
 
 const emit = defineEmits<{
   (e: 'update:modelValue', value: string): void;
@@ -76,8 +81,19 @@ function normalizeTimeOnBlur() {
   }
 }
 
-function setDayOffset(days: number) {
-  const dt = new Date();
+function setToday() {
+  datePart.value = toLocalDatePart(new Date());
+  if (!isValidTime24(timePart.value)) {
+    timePart.value = '23:59';
+  }
+  emitCombined();
+}
+
+function shiftDays(days: number) {
+  const match = datePart.value.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const dt = match
+    ? new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
+    : new Date();
   dt.setDate(dt.getDate() + days);
   datePart.value = toLocalDatePart(dt);
   if (!isValidTime24(timePart.value)) {
@@ -101,30 +117,18 @@ function setBeforeMidnight() {
       <button
         type="button"
         class="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] font-medium text-slate-300 hover:bg-slate-800"
-        @click="setDayOffset(0)"
+        @click="setToday"
       >
         Today
       </button>
       <button
+        v-for="offset in dayOffsets"
+        :key="offset"
         type="button"
         class="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] font-medium text-slate-300 hover:bg-slate-800"
-        @click="setDayOffset(1)"
+        @click="shiftDays(offset)"
       >
-        +1d
-      </button>
-      <button
-        type="button"
-        class="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] font-medium text-slate-300 hover:bg-slate-800"
-        @click="setDayOffset(2)"
-      >
-        +2d
-      </button>
-      <button
-        type="button"
-        class="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] font-medium text-slate-300 hover:bg-slate-800"
-        @click="setDayOffset(3)"
-      >
-        +3d
+        {{ offset > 0 ? `+${offset}d` : `${offset}d` }}
       </button>
       <button
         type="button"

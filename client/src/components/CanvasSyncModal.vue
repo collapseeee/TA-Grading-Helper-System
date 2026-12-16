@@ -40,6 +40,7 @@ const emit = defineEmits<{
 }>();
 
 const assignmentUrl = ref('');
+const canvasBaseUrlInput = ref('');
 const apiTokenInput = ref('');
 const saveTokenForAll = ref(true);
 const editingToken = ref(false);
@@ -55,6 +56,7 @@ watch(
   ([isOpen]) => {
     if (!isOpen) return;
     assignmentUrl.value = props.assignment?.canvasAssignmentUrl ?? '';
+    canvasBaseUrlInput.value = props.tokenStatus.canvasBaseUrl ?? '';
     apiTokenInput.value = '';
     saveTokenForAll.value = true;
     editingToken.value = !props.tokenStatus.hasSavedToken;
@@ -121,7 +123,9 @@ const canSubmitSync = computed(() => {
 });
 
 const canSaveGlobalToken = computed(() => {
-  return !busy.value && apiTokenInput.value.trim().length > 0;
+  if (busy.value) return false;
+  if (apiTokenInput.value.trim().length > 0) return true;
+  return props.tokenStatus.hasSavedToken && canvasBaseUrlInput.value.trim().length > 0;
 });
 
 async function handleSaveGlobalToken() {
@@ -130,11 +134,14 @@ async function handleSaveGlobalToken() {
   errorMessage.value = '';
   statusMessage.value = '';
   try {
-    const nextStatus = await saveCanvasToken(apiTokenInput.value.trim());
+    const nextStatus = await saveCanvasToken(
+      apiTokenInput.value.trim() || undefined,
+      canvasBaseUrlInput.value.trim() || undefined
+    );
     apiTokenInput.value = '';
     editingToken.value = false;
     emit('token-updated', nextStatus);
-    statusMessage.value = `Saved Mango Canvas token (${nextStatus.tokenHint ?? '••••'}). It will be reused automatically across all assignments.`;
+    statusMessage.value = `Saved Mango Canvas settings (${nextStatus.tokenHint ?? '••••'}). It will be reused automatically across all assignments.`;
   } catch (err) {
     errorMessage.value = (err as Error).message;
   } finally {
@@ -248,6 +255,19 @@ async function handleSync() {
           </div>
         </div>
 
+        <!-- Canvas Base URL (Global Mode) -->
+        <div v-if="isGlobalMode" class="space-y-1.5">
+          <label class="block text-xs font-medium text-slate-300">
+            Mango Canvas Base URL (for Course &amp; Assignment Picker)
+          </label>
+          <input
+            v-model="canvasBaseUrlInput"
+            type="url"
+            placeholder="https://mango-cmu.instructure.com"
+            class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
+          />
+        </div>
+
         <!-- Assignment URL (Assignment Mode Only) -->
         <div v-if="!isGlobalMode" class="space-y-1.5">
           <label class="block text-xs font-medium text-slate-300">
@@ -256,7 +276,7 @@ async function handleSync() {
           <input
             v-model="assignmentUrl"
             type="url"
-            placeholder="https://mango.cmu.ac.th/courses/12345/assignments/67890"
+            placeholder="https://mango-cmu.instructure.com/courses/12345/assignments/67890"
             class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
           />
           <div v-if="parsedUrlPreview" class="text-[11px]">
