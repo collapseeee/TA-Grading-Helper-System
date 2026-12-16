@@ -32,10 +32,16 @@ import {
 } from '../api/client';
 import type {
   AssignmentConfig,
+  LatePenaltyTier,
   SidebarFilter,
   StudentSubmission,
   SubmissionStatus,
 } from '../types';
+import {
+  applyLatePenalty,
+  getLateBadgeLabel,
+  syncLateCommentNote,
+} from '../utils/late';
 import { getStatusMeta } from '../utils/status';
 import { getTodayBeforeMidnightIso } from '../utils/deadline';
 import DeadlinePicker from './DeadlinePicker.vue';
@@ -89,6 +95,7 @@ let lastLoadedStudentId: string | null = null;
 const draftStatus = ref<SubmissionStatus>('PENDING');
 const draftScore = ref<number | null>(null);
 const draftComment = ref('');
+const draftLateTier = ref<LatePenaltyTier>('NONE');
 const savingGrade = ref(false);
 const gradeFeedback = ref('');
 const copiedField = ref<'score' | 'comment' | null>(null);
@@ -237,6 +244,8 @@ watch(
     draftStatus.value = student.status;
     draftScore.value = student.score;
     draftComment.value = student.comment;
+    draftLateTier.value =
+      student.latePenaltyTier ?? (student.isCanvasLate ? 'WEEK_1' : 'NONE');
     dockFixingDeadline.value =
       student.resubmissionDeadline ?? getTodayBeforeMidnightIso();
 
@@ -391,6 +400,27 @@ function applyQuickScore(fraction: number) {
   draftScore.value = val;
 }
 
+function applyLateDeductionToDraft(tier: 'WEEK_1' | 'OVER_WEEK_1') {
+  const baseScore =
+    draftScore.value === null || (draftScore.value as unknown) === ''
+      ? props.assignment.maxScore
+      : Number(draftScore.value);
+  if (!Number.isFinite(baseScore)) return;
+  draftScore.value = applyLatePenalty(baseScore, tier);
+  draftLateTier.value = tier;
+  draftComment.value = syncLateCommentNote(draftComment.value, tier);
+}
+
+async function selectLateTier(tier: LatePenaltyTier) {
+  if (!currentStudent.value) return;
+  draftLateTier.value = tier;
+  draftComment.value = syncLateCommentNote(draftComment.value, tier);
+  if (currentStudent.value.status === 'CORRECT') {
+    draftScore.value = applyLatePenalty(props.assignment.maxScore, tier);
+    await saveGrade();
+  }
+}
+
 function appendChip(chip: string) {
   if (!draftComment.value.trim()) {
     draftComment.value = chip;
@@ -414,6 +444,14 @@ async function saveGrade(canvasSubmittedOverride?: boolean): Promise<boolean> {
       );
     }
 
+    const existingTier =
+      currentStudent.value.latePenaltyTier ??
+      (currentStudent.value.isCanvasLate ? 'WEEK_1' : 'NONE');
+    const includeLateTier =
+      currentStudent.value.isCanvasLate ||
+      draftLateTier.value !== existingTier ||
+      draftLateTier.value !== 'NONE';
+
     const { student } = await updateStudentGrade(
       props.assignment.id,
       currentStudent.value.studentId,
@@ -425,6 +463,7 @@ async function saveGrade(canvasSubmittedOverride?: boolean): Promise<boolean> {
           canvasSubmittedOverride !== undefined
             ? canvasSubmittedOverride
             : currentStudent.value.canvasSubmitted,
+        ...(includeLateTier ? { latePenaltyTier: draftLateTier.value } : {}),
       }
     );
     emit('student-updated', student);
@@ -556,11 +595,18 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
                 {{ getStatusMeta(currentStudent.status).label }}
               </span>
               <span
-                v-if="currentStudent.isCanvasLate"
-                class="inline-flex items-center gap-1 rounded bg-rose-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-rose-300"
+                v-if="currentStudent.isCanvasLate || (currentStudent.latePenaltyTier && currentStudent.latePenaltyTier !== 'NONE')"
+                class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-semibold"
+                :class="
+                  currentStudent.latePenaltyTier === 'OVER_WEEK_1'
+                    ? 'bg-red-500/20 text-red-300'
+                    : currentStudent.latePenaltyTier === 'NONE'
+                    ? 'bg-slate-700/70 text-slate-300'
+                    : 'bg-rose-500/15 text-rose-300'
+                "
               >
                 <Clock class="h-3 w-3" />
-                Canvas Late
+                {{ getLateBadgeLabel(currentStudent.latePenaltyTier, currentStudent.isCanvasLate) }}
               </span>
               <span
                 v-if="currentStudent.execution"
@@ -968,33 +1014,107 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
             </div>
           </div>
 
+          <!-- Late Penalty Tier -->
+          <div
+            v-if="currentStudent.isCanvasLate || draftLateTier !== 'NONE'"
+            class="space-y-1.5 rounded-lg border border-rose-500/25 bg-rose-950/20 p-2.5"
+          >
+            <div class="flex items-center justify-between">
+              <span class="inline-flex items-center gap-1 text-[11px] font-semibold text-rose-200">
+                <Clock class="h-3 w-3" />
+                Late Judgement
+              </span>
+              <span
+                v-if="currentStudent.submittedAt"
+                class="text-[10px] text-slate-400"
+                :title="new Date(currentStudent.submittedAt).toLocaleString()"
+              >
+                {{ new Date(currentStudent.submittedAt).toLocaleDateString() }}
+              </span>
+            </div>
+            <div class="grid grid-cols-3 gap-1">
+              <button
+                type="button"
+                class="rounded border px-1.5 py-1 text-[10px] font-medium transition-colors"
+                :class="
+                  draftLateTier === 'NONE'
+                    ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-200'
+                    : 'border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800'
+                "
+                @click="selectLateTier('NONE')"
+              >
+                Waive (0%)
+              </button>
+              <button
+                type="button"
+                class="rounded border px-1.5 py-1 text-[10px] font-medium transition-colors"
+                :class="
+                  draftLateTier === 'WEEK_1'
+                    ? 'border-amber-500/50 bg-amber-500/20 text-amber-200'
+                    : 'border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800'
+                "
+                @click="selectLateTier('WEEK_1')"
+              >
+                ≤1 wk (-25%)
+              </button>
+              <button
+                type="button"
+                class="rounded border px-1.5 py-1 text-[10px] font-medium transition-colors"
+                :class="
+                  draftLateTier === 'OVER_WEEK_1'
+                    ? 'border-rose-500/50 bg-rose-500/20 text-rose-200'
+                    : 'border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800'
+                "
+                @click="selectLateTier('OVER_WEEK_1')"
+              >
+                &gt;1 wk (-50%)
+              </button>
+            </div>
+          </div>
+
           <!-- Score Input -->
           <div>
-            <div class="mb-1.5 flex items-center justify-between">
+            <div class="mb-1.5 flex items-center justify-between gap-1">
               <label class="text-xs font-medium text-slate-300">
                 Score (0 – {{ assignment.maxScore }})
               </label>
-              <div class="flex gap-1">
+              <div class="flex flex-wrap gap-1">
                 <button
                   type="button"
-                  class="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800"
+                  class="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800"
                   @click="applyQuickScore(0)"
                 >
                   0
                 </button>
                 <button
                   type="button"
-                  class="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800"
+                  class="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800"
                   @click="applyQuickScore(0.5)"
                 >
                   Half
                 </button>
                 <button
                   type="button"
-                  class="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] text-emerald-300 hover:bg-slate-800"
+                  class="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[11px] text-emerald-300 hover:bg-slate-800"
                   @click="applyQuickScore(1)"
                 >
                   Full
+                </button>
+                <button
+                  type="button"
+                  class="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20"
+                  title="Deduct 25% from current score (or Max Score if blank)"
+                  @click="applyLateDeductionToDraft('WEEK_1')"
+                >
+                  -25%
+                </button>
+                <button
+                  type="button"
+                  class="rounded border border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20"
+                  title="Deduct 50% from current score (or Max Score if blank)"
+                  @click="applyLateDeductionToDraft('OVER_WEEK_1')"
+                >
+                  -50%
                 </button>
               </div>
             </div>
@@ -1003,7 +1123,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
               type="number"
               min="0"
               :max="assignment.maxScore"
-              step="0.5"
+              step="any"
               placeholder="Unscored"
               class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm font-semibold text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
             />

@@ -2,6 +2,7 @@
 import { computed } from 'vue';
 import { CheckCircle2, Clock, Search } from 'lucide-vue-next';
 import type { SidebarFilter, StudentSubmission } from '../types';
+import { getLateBadgeLabel } from '../utils/late';
 import { getStatusMeta, isTriageStatus } from '../utils/status';
 
 const props = defineProps<{
@@ -116,12 +117,19 @@ const filteredStudents = computed(() => {
               {{ student.studentId }}
             </span>
             <span
-              v-if="student.isCanvasLate"
-              class="inline-flex items-center gap-0.5 rounded bg-rose-500/15 px-1 py-0.5 text-[9px] font-semibold text-rose-300"
-              title="Canvas filename contained _LATE_"
+              v-if="student.isCanvasLate || (student.latePenaltyTier && student.latePenaltyTier !== 'NONE')"
+              class="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-semibold"
+              :class="
+                student.latePenaltyTier === 'OVER_WEEK_1'
+                  ? 'bg-red-500/20 text-red-300'
+                  : student.latePenaltyTier === 'NONE'
+                  ? 'bg-slate-700/70 text-slate-300'
+                  : 'bg-rose-500/15 text-rose-300'
+              "
+              title="Canvas late submission"
             >
               <Clock class="h-2.5 w-2.5" />
-              LATE
+              {{ getLateBadgeLabel(student.latePenaltyTier, student.isCanvasLate) }}
             </span>
           </div>
           <p class="truncate text-xs text-slate-400">

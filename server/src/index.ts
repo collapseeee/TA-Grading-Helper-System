@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import multer from 'multer';
+import { applyLatePenalty, syncLateCommentNote } from './evaluator.js';
 import {
   classifyStudentAssets,
   ingestCanvasSubmissionFiles,
@@ -30,9 +31,12 @@ import {
 import type {
   AppStatePayload,
   AssignmentConfig,
+  LatePenaltyTier,
   StudentSubmission,
   SubmissionStatus,
 } from './types.js';
+
+const VALID_LATE_TIERS = new Set<LatePenaltyTier>(['NONE', 'WEEK_1', 'OVER_WEEK_1']);
 
 type GradeRouteOutcome<P = { student: StudentSubmission }> =
   | { errorStatus: number; error: string }
@@ -382,6 +386,20 @@ app.post(
         }
       }
 
+      let submissionLastModified: Array<number | undefined> = [];
+      if (typeof req.body.submissionLastModified === 'string') {
+        try {
+          const parsed = JSON.parse(req.body.submissionLastModified);
+          if (Array.isArray(parsed)) {
+            submissionLastModified = parsed.map((ts) =>
+              typeof ts === 'number' && Number.isFinite(ts) ? ts : undefined
+            );
+          }
+        } catch {
+          // Ignore malformed timestamps
+        }
+      }
+
       const { students, unparsedFiles } = submissionZip
         ? await ingestCanvasSubmissionZip(id, submissionZip.buffer)
         : await ingestCanvasSubmissionFiles(
@@ -389,6 +407,7 @@ app.post(
             submissionFiles.map((file, idx) => ({
               relPath: submissionPaths[idx] || file.originalname,
               buffer: file.buffer,
+              lastModifiedMs: submissionLastModified[idx],
             }))
           );
 
@@ -703,6 +722,7 @@ app.patch('/api/students/:id/grade', async (req: Request, res: Response) => {
       status?: SubmissionStatus;
       comment?: string;
       canvasSubmitted?: boolean;
+      latePenaltyTier?: LatePenaltyTier;
     };
 
     const outcome = await mutateGrades<GradeRouteOutcome>(assignmentId, (grades) => {
@@ -743,6 +763,24 @@ app.patch('/api/students/:id/grade', async (req: Request, res: Response) => {
 
       if (typeof body.comment === 'string') {
         student.comment = body.comment;
+      }
+
+      if (body.latePenaltyTier !== undefined) {
+        if (!VALID_LATE_TIERS.has(body.latePenaltyTier)) {
+          return {
+            result: { errorStatus: 400, error: `Invalid latePenaltyTier "${body.latePenaltyTier}".` },
+            save: false,
+          };
+        }
+        const tierChanged = body.latePenaltyTier !== student.latePenaltyTier;
+        student.latePenaltyTier = body.latePenaltyTier;
+        student.latePenaltyManual = true;
+        if (tierChanged) {
+          student.comment = syncLateCommentNote(student.comment, student.latePenaltyTier);
+          if (body.score === undefined && student.status === 'CORRECT') {
+            student.score = applyLatePenalty(assignment.maxScore, student.latePenaltyTier);
+          }
+        }
       }
 
       if (typeof body.canvasSubmitted === 'boolean') {

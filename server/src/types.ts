@@ -1,3 +1,5 @@
+export type LatePenaltyTier = 'NONE' | 'WEEK_1' | 'OVER_WEEK_1';
+
 export type SubmissionStatus =
   | 'UNCOMPILED'
   | 'COMPILE_ERROR'
@@ -40,6 +42,9 @@ export interface StudentSubmission {
   studentId: string;
   studentName: string;
   isCanvasLate: boolean;            // True if Canvas filename contained _LATE_
+  latePenaltyTier: LatePenaltyTier; // 'NONE' (0%), 'WEEK_1' (-25%), 'OVER_WEEK_1' (-50%)
+  latePenaltyManual?: boolean;      // True if TA manually overrode latePenaltyTier
+  submittedAt?: string | null;      // Latest archive/file timestamp (ISO) when available
   status: SubmissionStatus;
   javaFiles: string[];              // Relative paths inside students/<id>/raw/
   csvFiles: string[];               // Original CSV filenames submitted by student
