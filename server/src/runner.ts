@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
-import { evaluateOutput } from './evaluator.js';
+import { evaluateOutput, resolveLatePenaltyTier } from './evaluator.js';
 import { injectAuthoritativeCsv, prepareStudentSandbox } from './javaAnalyzer.js';
 import { getStudentSandboxDir } from './store.js';
 import type { AssignmentConfig, StudentSubmission } from './types.js';
@@ -241,6 +241,7 @@ export async function compileAndEvaluateStudent(
 ): Promise<void> {
   const wasReviewed = student.status === 'REVIEWED';
   const prevScore = student.score;
+  student.latePenaltyTier = resolveLatePenaltyTier(student, assignment.dueDate);
   const csvLiterals = await compileStudent(assignmentId, student);
   if (student.status === 'COMPILED') {
     await executeStudent(assignmentId, student, assignment, csvLiterals);

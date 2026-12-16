@@ -4,8 +4,9 @@ import {
   AlertTriangle,
   ArrowLeft,
   CheckCircle2,
+  CloudDownload,
   FolderPlus,
-  GraduationCap,
+  KeyRound,
   Loader2,
   Play,
   RefreshCw,
@@ -21,10 +22,16 @@ import {
   selectAssignment,
 } from './api/client';
 import CompileTriageView from './components/CompileTriageView.vue';
+import CanvasSyncModal from './components/CanvasSyncModal.vue';
 import GradingWorkspace from './components/GradingWorkspace.vue';
 import LandingPage from './components/LandingPage.vue';
 import SetupUploadModal from './components/SetupUploadModal.vue';
-import type { AppStatePayload, AssignmentSummary, StudentSubmission } from './types';
+import type {
+  AppStatePayload,
+  AssignmentSummary,
+  CanvasTokenStatus,
+  StudentSubmission,
+} from './types';
 
 const state = ref<AppStatePayload>({
   assignments: [],
@@ -44,6 +51,16 @@ const triageFocusStudentId = ref<string | null>(null);
 
 const setupModalOpen = ref(false);
 const setupModalMode = ref<'create' | 'edit'>('create');
+const canvasSyncModalOpen = ref(false);
+const canvasSyncWarning = ref('');
+const canvasTokenStatus = computed<CanvasTokenStatus>(
+  () =>
+    state.value.canvasTokenStatus ?? {
+      hasSavedToken: false,
+      tokenHint: null,
+      updatedAt: null,
+    }
+);
 const deleteTarget = ref<{ id: string; name: string } | null>(null);
 const deleting = ref(false);
 
@@ -53,6 +70,7 @@ const counts = computed(() => {
     (s) => s.status === 'COMPILE_ERROR' || s.status === 'NO_MAIN'
   ).length;
   const fixing = list.filter((s) => s.status === 'FIXING').length;
+  const missing = list.filter((s) => s.status === 'MISSING').length;
   const correct = list.filter((s) => s.status === 'CORRECT').length;
   const pending = list.filter((s) => s.status === 'PENDING').length;
   const reviewed = list.filter((s) => s.status === 'REVIEWED').length;
@@ -61,6 +79,7 @@ const counts = computed(() => {
     total: list.length,
     compileError,
     fixing,
+    missing,
     correct,
     pending,
     reviewed,
@@ -68,11 +87,16 @@ const counts = computed(() => {
   };
 });
 
+const isWrittenAssignment = computed(
+  () => state.value.assignment?.assignmentType === 'written'
+);
+
 function applyAppState(payload: AppStatePayload, autoSelectTriage = false) {
   state.value = payload;
   if (payload.unparsedFiles && payload.unparsedFiles.length > 0) {
     unparsedWarning.value = payload.unparsedFiles;
   }
+  canvasSyncWarning.value = payload.canvasSyncWarning ?? '';
 
   const exists = payload.students.some(
     (s) => s.studentId === selectedStudentId.value
@@ -237,6 +261,13 @@ function closeTriage(studentId?: string) {
   viewMode.value = 'workspace';
 }
 
+function handleTokenUpdated(status: CanvasTokenStatus) {
+  state.value = {
+    ...state.value,
+    canvasTokenStatus: status,
+  };
+}
+
 onMounted(loadInitialState);
 </script>
 
@@ -251,15 +282,33 @@ onMounted(loadInitialState);
             class="flex items-center gap-2 text-left transition-opacity hover:opacity-85"
             @click="goToLanding"
           >
-            <div class="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-500/20 text-amber-400">
-              <GraduationCap class="h-5 w-5" />
-            </div>
+            <img
+              src="/icons.png"
+              alt="TA-GHS"
+              class="h-8 w-8 rounded-lg object-contain"
+            />
             <div>
               <span class="text-sm font-bold tracking-tight text-slate-100">TA-GHS</span>
               <span class="ml-1.5 hidden text-[11px] text-slate-400 sm:inline">
                 TA Grading Helper
               </span>
             </div>
+          </button>
+
+          <button
+            v-if="viewMode === 'landing'"
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+            title="Manage global Mango Canvas API token reused across all assignments"
+            @click="canvasSyncModalOpen = true"
+          >
+            <KeyRound class="h-3.5 w-3.5 text-amber-400" />
+            <span>Canvas Token</span>
+            <span
+              v-if="canvasTokenStatus.hasSavedToken"
+              class="h-1.5 w-1.5 rounded-full bg-emerald-400"
+              title="Saved locally"
+            />
           </button>
 
           <button
@@ -280,7 +329,7 @@ onMounted(loadInitialState);
               @change="handleSwitchAssignment"
             >
               <option v-for="item in state.assignments" :key="item.id" :value="item.id">
-                {{ item.name }} ({{ item.checkedCount }}/{{ item.studentCount }})
+                {{ item.courseName ? `${item.courseName} · ${item.name}` : item.name }} ({{ item.checkedCount }}/{{ item.studentCount }})
               </option>
             </select>
           </div>
@@ -307,6 +356,22 @@ onMounted(loadInitialState);
             </button>
 
             <button
+              type="button"
+              class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+              title="Sync exact submission timestamps & lateness from Mango Canvas"
+              @click="canvasSyncModalOpen = true"
+            >
+              <CloudDownload class="h-3.5 w-3.5 text-amber-400" />
+              <span>Sync Canvas</span>
+              <span
+                v-if="state.assignment.canvasSyncedAt"
+                class="h-1.5 w-1.5 rounded-full bg-emerald-400"
+                title="Synced with Mango Canvas"
+              />
+            </button>
+
+            <button
+              v-if="!isWrittenAssignment"
               type="button"
               class="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-50"
               :disabled="rerunningAll"
@@ -336,7 +401,14 @@ onMounted(loadInitialState);
           <span class="rounded-md bg-slate-800 px-2 py-1 text-slate-200">
             Total: {{ counts.total }}
           </span>
+          <span
+            v-if="isWrittenAssignment"
+            class="rounded-md border border-indigo-500/30 bg-indigo-500/15 px-2 py-1 text-indigo-300"
+          >
+            Written / Handwriting
+          </span>
           <button
+            v-if="!isWrittenAssignment"
             type="button"
             class="rounded-md border border-rose-500/30 bg-rose-500/15 px-2 py-1 text-rose-300 hover:bg-rose-500/25"
             @click="openTriage()"
@@ -344,13 +416,23 @@ onMounted(loadInitialState);
             Compile Error: {{ counts.compileError }}
           </button>
           <button
+            v-if="!isWrittenAssignment"
             type="button"
             class="rounded-md border border-sky-500/30 bg-sky-500/15 px-2 py-1 text-sky-300 hover:bg-sky-500/25"
             @click="openTriage()"
           >
             Fixing: {{ counts.fixing }}
           </button>
-          <span class="rounded-md border border-emerald-500/30 bg-emerald-500/15 px-2 py-1 text-emerald-300">
+          <span
+            v-if="counts.missing > 0"
+            class="rounded-md border border-zinc-600/60 bg-zinc-800/70 px-2 py-1 text-zinc-300"
+          >
+            Missing: {{ counts.missing }}
+          </span>
+          <span
+            v-if="!isWrittenAssignment"
+            class="rounded-md border border-emerald-500/30 bg-emerald-500/15 px-2 py-1 text-emerald-300"
+          >
             Correct (Auto): {{ counts.correct }}
           </span>
           <span class="rounded-md border border-amber-500/30 bg-amber-500/15 px-2 py-1 text-amber-300">
@@ -369,7 +451,12 @@ onMounted(loadInitialState);
 
     <!-- Stage Banner for Compile Errors / Fixing -->
     <div
-      v-if="viewMode !== 'landing' && state.assignment && (counts.compileError > 0 || counts.fixing > 0)"
+      v-if="
+        viewMode !== 'landing' &&
+        state.assignment &&
+        !isWrittenAssignment &&
+        (counts.compileError > 0 || counts.fixing > 0)
+      "
       class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs"
     >
       <div class="flex items-center gap-2 text-amber-200">
@@ -426,6 +513,16 @@ onMounted(loadInitialState);
       </button>
     </div>
 
+    <div
+      v-if="canvasSyncWarning"
+      class="flex shrink-0 items-center justify-between border-b border-amber-500/30 bg-amber-950/30 px-4 py-2 text-xs text-amber-200"
+    >
+      <span>Canvas auto-sync notice: {{ canvasSyncWarning }}</span>
+      <button type="button" class="text-slate-400 hover:text-white" @click="canvasSyncWarning = ''">
+        <X class="h-4 w-4" />
+      </button>
+    </div>
+
     <!-- Main Body -->
     <div v-if="loading" class="flex flex-1 items-center justify-center text-sm text-slate-400">
       <Loader2 class="mr-2.5 h-5 w-5 animate-spin text-amber-400" />
@@ -457,6 +554,8 @@ onMounted(loadInitialState);
         @update:selected-student-id="selectedStudentId = $event"
         @student-updated="handleStudentUpdated"
         @open-triage="openTriage"
+        @open-canvas-sync="canvasSyncModalOpen = true"
+        @open-settings="openEditModal"
       />
     </template>
 
@@ -474,8 +573,20 @@ onMounted(loadInitialState);
       :open="setupModalOpen"
       :mode="setupModalMode"
       :assignment="state.assignment"
+      :has-saved-canvas-token="canvasTokenStatus.hasSavedToken"
+      :saved-canvas-base-url="canvasTokenStatus.canvasBaseUrl"
       @close="setupModalOpen = false"
       @completed="handleSetupCompleted"
+    />
+
+    <!-- Canvas Sync / Global Token Modal -->
+    <CanvasSyncModal
+      :open="canvasSyncModalOpen"
+      :assignment="viewMode === 'landing' ? null : state.assignment"
+      :token-status="canvasTokenStatus"
+      @close="canvasSyncModalOpen = false"
+      @token-updated="handleTokenUpdated"
+      @synced="applyAppState($event.state)"
     />
 
     <!-- Delete Confirmation Modal -->

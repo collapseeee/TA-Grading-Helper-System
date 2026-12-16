@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue';
 import {
   AlertTriangle,
   ArrowRight,
+  Calendar,
   CheckCircle2,
   Clock,
   FileCode2,
@@ -17,7 +18,7 @@ import {
   saveStudentSource,
 } from '../api/client';
 import type { StudentSubmission } from '../types';
-import { getTodayBeforeMidnightIso } from '../utils/deadline';
+import { formatDateTime24, getTodayBeforeMidnightIso } from '../utils/deadline';
 import { getStatusMeta, isTriageStatus } from '../utils/status';
 import DeadlinePicker from './DeadlinePicker.vue';
 
@@ -273,11 +274,20 @@ async function handleResubmitFiles(event: Event) {
           </div>
           <span class="truncate text-xs text-slate-400">{{ student.studentName }}</span>
           <span
+            v-if="
+              formatDateTime24(student.submittedAt) &&
+              (student.submittedAtSource === 'canvas_api' || student.submittedAtSource === 'resubmit')
+            "
+            class="font-mono text-[10px] text-slate-500"
+          >
+            {{ formatDateTime24(student.submittedAt) }}
+          </span>
+          <span
             v-if="student.status === 'FIXING' && student.resubmissionDeadline"
             class="inline-flex items-center gap-1 text-[10px] text-sky-300"
           >
             <Clock class="h-3 w-3" />
-            Due {{ new Date(student.resubmissionDeadline).toLocaleString() }}
+            Due {{ formatDateTime24(student.resubmissionDeadline) }}
           </span>
         </button>
       </div>
@@ -301,13 +311,24 @@ async function handleResubmitFiles(event: Event) {
               >
                 {{ getStatusMeta(currentStudent.status).label }}
               </span>
+              <span
+                v-if="
+                  formatDateTime24(currentStudent.submittedAt) &&
+                  (currentStudent.submittedAtSource === 'canvas_api' ||
+                    currentStudent.submittedAtSource === 'resubmit')
+                "
+                class="inline-flex items-center gap-1 rounded bg-slate-800/80 px-2 py-0.5 font-mono text-[11px] text-slate-300"
+              >
+                <Calendar class="h-3 w-3 text-slate-400" />
+                Submitted {{ formatDateTime24(currentStudent.submittedAt) }}
+              </span>
             </div>
             <p
               v-if="currentStudent.status === 'FIXING' && currentStudent.resubmissionDeadline"
               class="mt-0.5 text-xs text-sky-300"
             >
               Awaiting resubmission before
-              {{ new Date(currentStudent.resubmissionDeadline).toLocaleString() }}
+              {{ formatDateTime24(currentStudent.resubmissionDeadline) }}
             </p>
           </div>
         </div>

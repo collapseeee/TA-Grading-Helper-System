@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import type {
   AssignmentConfig,
   AssignmentSummary,
+  CanvasTokenStatus,
   GradesDatabase,
   StudentSubmission,
   WorkspaceIndex,
@@ -26,6 +27,138 @@ export function getAssignmentsRoot(): string {
 
 export function getWorkspaceIndexPath(): string {
   return path.join(getWorkspaceRoot(), 'index.json');
+}
+
+export function getCanvasCredentialsPath(): string {
+  return path.join(getWorkspaceRoot(), 'canvas-credentials.json');
+}
+
+interface StoredCanvasCredentials {
+  apiToken: string;
+  canvasBaseUrl?: string;
+  updatedAt: string;
+}
+
+function maskToken(token: string): string {
+  if (token.length <= 6) return '••••';
+  return `••••${token.slice(-4)}`;
+}
+
+export async function readCanvasCredentials(): Promise<StoredCanvasCredentials | null> {
+  const raw = await readJsonFile<StoredCanvasCredentials>(getCanvasCredentialsPath());
+  if (!raw || typeof raw.apiToken !== 'string' || !raw.apiToken.trim()) {
+    return null;
+  }
+  return {
+    apiToken: raw.apiToken.trim(),
+    canvasBaseUrl:
+      typeof raw.canvasBaseUrl === 'string' && raw.canvasBaseUrl.trim()
+        ? raw.canvasBaseUrl.trim()
+        : undefined,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+  };
+}
+
+async function inferCanvasBaseUrlFromAssignments(): Promise<string | null> {
+  const index = await readWorkspaceIndex();
+  for (const id of index.assignmentIds) {
+    const config = await readAssignment(id);
+    if (!config?.canvasAssignmentUrl) continue;
+    try {
+      const parsed = new URL(config.canvasAssignmentUrl);
+      if (parsed.origin && parsed.origin !== 'null') {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore malformed URLs
+    }
+  }
+  return null;
+}
+
+export async function getCanvasTokenStatus(): Promise<CanvasTokenStatus> {
+  const creds = await readCanvasCredentials();
+  const inferredBaseUrl =
+    creds?.canvasBaseUrl ?? (await inferCanvasBaseUrlFromAssignments());
+  if (!creds) {
+    return {
+      hasSavedToken: false,
+      tokenHint: null,
+      canvasBaseUrl: inferredBaseUrl ?? null,
+      updatedAt: null,
+    };
+  }
+  return {
+    hasSavedToken: true,
+    tokenHint: maskToken(creds.apiToken),
+    canvasBaseUrl: inferredBaseUrl ?? null,
+    updatedAt: creds.updatedAt || null,
+  };
+}
+
+export async function writeCanvasCredentials(
+  apiToken: string,
+  canvasBaseUrl?: string
+): Promise<CanvasTokenStatus> {
+  const trimmed = apiToken.trim();
+  if (!trimmed) {
+    throw new Error('Canvas personal access token cannot be empty.');
+  }
+  const filePath = getCanvasCredentialsPath();
+
+  await withFileLock(filePath, async () => {
+    const existing = await readJsonFile<StoredCanvasCredentials>(filePath);
+    const resolvedBaseUrl =
+      typeof canvasBaseUrl === 'string'
+        ? canvasBaseUrl.trim() || undefined
+        : existing?.canvasBaseUrl?.trim() || undefined;
+
+    const payload: StoredCanvasCredentials = {
+      apiToken: trimmed,
+      ...(resolvedBaseUrl ? { canvasBaseUrl: resolvedBaseUrl } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    await writeJsonAtomic(filePath, payload);
+    try {
+      await fs.chmod(filePath, 0o600);
+    } catch {
+      // Ignore chmod restrictions on Windows / unsupported filesystems
+    }
+  });
+
+  return getCanvasTokenStatus();
+}
+
+export async function updateCanvasBaseUrl(canvasBaseUrl: string): Promise<void> {
+  const normalized = canvasBaseUrl.trim();
+  if (!normalized) return;
+  const filePath = getCanvasCredentialsPath();
+  await withFileLock(filePath, async () => {
+    const existing = await readJsonFile<StoredCanvasCredentials>(filePath);
+    if (!existing || typeof existing.apiToken !== 'string' || !existing.apiToken.trim()) {
+      return;
+    }
+    if (existing.canvasBaseUrl === normalized) return;
+    const payload: StoredCanvasCredentials = {
+      apiToken: existing.apiToken.trim(),
+      canvasBaseUrl: normalized,
+      updatedAt: existing.updatedAt || new Date().toISOString(),
+    };
+    await writeJsonAtomic(filePath, payload);
+    try {
+      await fs.chmod(filePath, 0o600);
+    } catch {
+      // Ignore chmod restrictions on Windows / unsupported filesystems
+    }
+  });
+}
+
+export async function deleteCanvasCredentials(): Promise<CanvasTokenStatus> {
+  const filePath = getCanvasCredentialsPath();
+  await withFileLock(filePath, async () => {
+    await fs.rm(filePath, { force: true });
+  });
+  return { hasSavedToken: false, tokenHint: null, canvasBaseUrl: null, updatedAt: null };
 }
 
 const writeLocks = new Map<string, Promise<void>>();
@@ -61,6 +194,10 @@ export function getAssignmentDir(assignmentId: string): string {
   return path.join(getAssignmentsRoot(), assignmentId);
 }
 
+export function getAnswerKeyDir(assignmentId: string): string {
+  return path.join(getAssignmentDir(assignmentId), 'answer-key');
+}
+
 export function getAssignmentJsonPath(assignmentId: string): string {
   return path.join(getAssignmentDir(assignmentId), 'assignment.json');
 }
@@ -83,6 +220,10 @@ export function getStudentRawDir(assignmentId: string, studentId: string): strin
 
 export function getStudentSandboxDir(assignmentId: string, studentId: string): string {
   return path.join(getStudentsRoot(assignmentId), studentId, 'sandbox');
+}
+
+export function getStudentProvenancePath(assignmentId: string, studentId: string): string {
+  return path.join(getStudentsRoot(assignmentId), studentId, 'provenance.json');
 }
 
 export async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
@@ -172,6 +313,10 @@ export function migrateReviewedStatus(grades: GradesDatabase): boolean {
   const now = new Date().toISOString();
 
   for (const student of Object.values(grades)) {
+    if (!student.latePenaltyTier) {
+      student.latePenaltyTier = student.isCanvasLate ? 'WEEK_1' : 'NONE';
+      modified = true;
+    }
     if (student.status === 'PENDING' && student.score !== null) {
       student.status = 'REVIEWED';
       student.updatedAt = now;
@@ -238,6 +383,7 @@ export async function listAssignmentSummaries(): Promise<AssignmentSummary[]> {
     summaries.push({
       id: config.id,
       name: config.name,
+      ...(config.courseName ? { courseName: config.courseName } : {}),
       dueDate: config.dueDate,
       maxScore: config.maxScore,
       createdAt: config.createdAt,

@@ -2,6 +2,8 @@
 import { computed } from 'vue';
 import { CheckCircle2, Clock, Search } from 'lucide-vue-next';
 import type { SidebarFilter, StudentSubmission } from '../types';
+import { formatDateTime24 } from '../utils/deadline';
+import { getLateBadgeLabel } from '../utils/late';
 import { getStatusMeta, isTriageStatus } from '../utils/status';
 
 const props = defineProps<{
@@ -25,16 +27,21 @@ const filterTabs = computed(() => {
     reviewed: props.students.filter((s) => s.status === 'REVIEWED').length,
     correct: props.students.filter((s) => s.status === 'CORRECT').length,
     triage: props.students.filter((s) => isTriageStatus(s.status)).length,
+    missing: props.students.filter((s) => s.status === 'MISSING').length,
     unchecked: props.students.filter((s) => !s.canvasSubmitted).length,
   };
-  return [
-    { id: 'all' as const, label: 'All', count: counts.all },
-    { id: 'pending' as const, label: 'Pending', count: counts.pending },
-    { id: 'reviewed' as const, label: 'Reviewed', count: counts.reviewed },
-    { id: 'correct' as const, label: 'Correct', count: counts.correct },
-    { id: 'triage' as const, label: 'Errors / Fixing', count: counts.triage },
-    { id: 'unchecked' as const, label: 'Unchecked', count: counts.unchecked },
+  const tabs: Array<{ id: SidebarFilter; label: string; count: number }> = [
+    { id: 'all', label: 'All', count: counts.all },
+    { id: 'pending', label: 'Pending', count: counts.pending },
+    { id: 'reviewed', label: 'Reviewed', count: counts.reviewed },
+    { id: 'correct', label: 'Correct', count: counts.correct },
+    { id: 'triage', label: 'Errors / Fixing', count: counts.triage },
+    { id: 'unchecked', label: 'Unchecked', count: counts.unchecked },
   ];
+  if (counts.missing > 0) {
+    tabs.splice(4, 0, { id: 'missing', label: 'Missing', count: counts.missing });
+  }
+  return tabs;
 });
 
 const filteredStudents = computed(() => {
@@ -44,6 +51,7 @@ const filteredStudents = computed(() => {
     if (props.activeFilter === 'reviewed' && student.status !== 'REVIEWED') return false;
     if (props.activeFilter === 'correct' && student.status !== 'CORRECT') return false;
     if (props.activeFilter === 'triage' && !isTriageStatus(student.status)) return false;
+    if (props.activeFilter === 'missing' && student.status !== 'MISSING') return false;
     if (props.activeFilter === 'unchecked' && student.canvasSubmitted) return false;
 
     if (!q) return true;
@@ -116,16 +124,34 @@ const filteredStudents = computed(() => {
               {{ student.studentId }}
             </span>
             <span
-              v-if="student.isCanvasLate"
-              class="inline-flex items-center gap-0.5 rounded bg-rose-500/15 px-1 py-0.5 text-[9px] font-semibold text-rose-300"
-              title="Canvas filename contained _LATE_"
+              v-if="student.isCanvasLate || (student.latePenaltyTier && student.latePenaltyTier !== 'NONE')"
+              class="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-semibold"
+              :class="
+                student.latePenaltyTier === 'OVER_WEEK_1'
+                  ? 'bg-red-500/20 text-red-300'
+                  : student.latePenaltyTier === 'NONE'
+                  ? 'bg-slate-700/70 text-slate-300'
+                  : 'bg-rose-500/15 text-rose-300'
+              "
+              title="Canvas late submission"
             >
               <Clock class="h-2.5 w-2.5" />
-              LATE
+              {{ getLateBadgeLabel(student.latePenaltyTier, student.isCanvasLate) }}
             </span>
           </div>
           <p class="truncate text-xs text-slate-400">
             {{ student.studentName }}
+          </p>
+          <p
+            v-if="
+              formatDateTime24(student.submittedAt) &&
+              (student.submittedAtSource === 'canvas_api' || student.submittedAtSource === 'resubmit')
+            "
+            data-testid="sidebar-submitted-at"
+            class="mt-0.5 font-mono text-[10px] text-slate-500"
+            :title="`Submitted: ${formatDateTime24(student.submittedAt)}`"
+          >
+            {{ formatDateTime24(student.submittedAt) }}
           </p>
           <div class="mt-1.5 flex items-center gap-1.5">
             <span

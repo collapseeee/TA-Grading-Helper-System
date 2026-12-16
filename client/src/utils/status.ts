@@ -52,6 +52,11 @@ const STATUS_META: Record<SubmissionStatus, StatusMeta> = {
     badgeClass: 'bg-slate-700/60 text-slate-300 border-slate-600',
     dotClass: 'bg-slate-400',
   },
+  MISSING: {
+    label: 'MISSING',
+    badgeClass: 'bg-zinc-800/80 text-zinc-400 border-zinc-600/60',
+    dotClass: 'bg-zinc-500',
+  },
 };
 
 export function getStatusMeta(status: SubmissionStatus): StatusMeta {

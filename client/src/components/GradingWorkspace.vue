@@ -5,6 +5,7 @@ import Prism from 'prismjs';
 import 'prismjs/components/prism-java';
 import {
   AlertTriangle,
+  Calendar,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -32,14 +33,21 @@ import {
 } from '../api/client';
 import type {
   AssignmentConfig,
+  LatePenaltyTier,
   SidebarFilter,
   StudentSubmission,
   SubmissionStatus,
 } from '../types';
+import {
+  applyLatePenalty,
+  getLateBadgeLabel,
+  syncLateCommentNote,
+} from '../utils/late';
 import { getStatusMeta } from '../utils/status';
-import { getTodayBeforeMidnightIso } from '../utils/deadline';
+import { formatDateTime24, getTodayBeforeMidnightIso } from '../utils/deadline';
 import DeadlinePicker from './DeadlinePicker.vue';
 import StudentSidebar from './StudentSidebar.vue';
+import WrittenViewer from './WrittenViewer.vue';
 
 const props = defineProps<{
   assignment: AssignmentConfig;
@@ -51,7 +59,16 @@ const emit = defineEmits<{
   (e: 'update:selectedStudentId', id: string | null): void;
   (e: 'student-updated', student: StudentSubmission): void;
   (e: 'open-triage', studentId: string): void;
+  (e: 'open-canvas-sync'): void;
+  (e: 'open-settings'): void;
 }>();
+
+function isVerifiedSubmittedAt(student: StudentSubmission): boolean {
+  return Boolean(
+    formatDateTime24(student.submittedAt) &&
+      (student.submittedAtSource === 'canvas_api' || student.submittedAtSource === 'resubmit')
+  );
+}
 
 const searchQuery = ref('');
 const activeFilter = ref<SidebarFilter>('all');
@@ -61,6 +78,10 @@ const currentStudent = computed(
     props.students.find((s) => s.studentId === props.selectedStudentId) ??
     props.students[0] ??
     null
+);
+
+const isWrittenAssignment = computed(
+  () => props.assignment.assignmentType === 'written'
 );
 
 // Rerun overrides
@@ -89,12 +110,13 @@ let lastLoadedStudentId: string | null = null;
 const draftStatus = ref<SubmissionStatus>('PENDING');
 const draftScore = ref<number | null>(null);
 const draftComment = ref('');
+const draftLateTier = ref<LatePenaltyTier>('NONE');
 const savingGrade = ref(false);
 const gradeFeedback = ref('');
 const copiedField = ref<'score' | 'comment' | null>(null);
 const dockFixingDeadline = ref('');
 
-const PRESET_CHIPS = [
+const CODING_CHIPS = [
   'Output matches expected format',
   'Logic/calculation mismatch',
   'Unhandled edge case',
@@ -102,6 +124,19 @@ const PRESET_CHIPS = [
   'Compile error - resubmission required',
   'Late submission',
 ];
+
+const WRITTEN_CHIPS = [
+  'Correct solution and clear explanation',
+  'Partially correct — missing steps',
+  'Incorrect final answer',
+  'Illegible / blurry handwriting',
+  'No submission',
+  'Late submission',
+];
+
+const presetChips = computed(() =>
+  isWrittenAssignment.value ? WRITTEN_CHIPS : CODING_CHIPS
+);
 
 const artifactTabs = computed<ArtifactTab[]>(() => {
   const s = currentStudent.value;
@@ -237,6 +272,8 @@ watch(
     draftStatus.value = student.status;
     draftScore.value = student.score;
     draftComment.value = student.comment;
+    draftLateTier.value =
+      student.latePenaltyTier ?? (student.isCanvasLate ? 'WEEK_1' : 'NONE');
     dockFixingDeadline.value =
       student.resubmissionDeadline ?? getTodayBeforeMidnightIso();
 
@@ -249,13 +286,17 @@ watch(
       editingSource.value = false;
       sourceCache.value = {};
 
-      if (student.javaFiles.length > 0) {
+      if (!isWrittenAssignment.value && student.javaFiles.length > 0) {
         const first = student.javaFiles[0];
         activeArtifactTab.value = `java:${first}`;
         await loadJavaFile(student.studentId, first);
       } else {
         activeArtifactTab.value = 'screenshots';
       }
+      return;
+    }
+
+    if (isWrittenAssignment.value) {
       return;
     }
 
@@ -391,6 +432,27 @@ function applyQuickScore(fraction: number) {
   draftScore.value = val;
 }
 
+function applyLateDeductionToDraft(tier: 'WEEK_1' | 'OVER_WEEK_1') {
+  const baseScore =
+    draftScore.value === null || (draftScore.value as unknown) === ''
+      ? props.assignment.maxScore
+      : Number(draftScore.value);
+  if (!Number.isFinite(baseScore)) return;
+  draftScore.value = applyLatePenalty(baseScore, tier);
+  draftLateTier.value = tier;
+  draftComment.value = syncLateCommentNote(draftComment.value, tier);
+}
+
+async function selectLateTier(tier: LatePenaltyTier) {
+  if (!currentStudent.value) return;
+  draftLateTier.value = tier;
+  draftComment.value = syncLateCommentNote(draftComment.value, tier);
+  if (currentStudent.value.status === 'CORRECT') {
+    draftScore.value = applyLatePenalty(props.assignment.maxScore, tier);
+    await saveGrade();
+  }
+}
+
 function appendChip(chip: string) {
   if (!draftComment.value.trim()) {
     draftComment.value = chip;
@@ -414,6 +476,14 @@ async function saveGrade(canvasSubmittedOverride?: boolean): Promise<boolean> {
       );
     }
 
+    const existingTier =
+      currentStudent.value.latePenaltyTier ??
+      (currentStudent.value.isCanvasLate ? 'WEEK_1' : 'NONE');
+    const includeLateTier =
+      currentStudent.value.isCanvasLate ||
+      draftLateTier.value !== existingTier ||
+      draftLateTier.value !== 'NONE';
+
     const { student } = await updateStudentGrade(
       props.assignment.id,
       currentStudent.value.studentId,
@@ -425,6 +495,7 @@ async function saveGrade(canvasSubmittedOverride?: boolean): Promise<boolean> {
           canvasSubmittedOverride !== undefined
             ? canvasSubmittedOverride
             : currentStudent.value.canvasSubmitted,
+        ...(includeLateTier ? { latePenaltyTier: draftLateTier.value } : {}),
       }
     );
     emit('student-updated', student);
@@ -556,22 +627,67 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
                 {{ getStatusMeta(currentStudent.status).label }}
               </span>
               <span
-                v-if="currentStudent.isCanvasLate"
-                class="inline-flex items-center gap-1 rounded bg-rose-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-rose-300"
+                v-if="currentStudent.isCanvasLate || (currentStudent.latePenaltyTier && currentStudent.latePenaltyTier !== 'NONE')"
+                class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-semibold"
+                :class="
+                  currentStudent.latePenaltyTier === 'OVER_WEEK_1'
+                    ? 'bg-red-500/20 text-red-300'
+                    : currentStudent.latePenaltyTier === 'NONE'
+                    ? 'bg-slate-700/70 text-slate-300'
+                    : 'bg-rose-500/15 text-rose-300'
+                "
               >
                 <Clock class="h-3 w-3" />
-                Canvas Late
+                {{ getLateBadgeLabel(currentStudent.latePenaltyTier, currentStudent.isCanvasLate) }}
               </span>
               <span
-                v-if="currentStudent.execution"
+                v-if="isVerifiedSubmittedAt(currentStudent)"
+                data-testid="student-submitted-at"
+                class="inline-flex items-center gap-1 rounded bg-slate-800/80 px-2 py-0.5 font-mono text-[11px] text-slate-300"
+                :title="
+                  currentStudent.submittedAtSource === 'resubmit'
+                    ? `Resubmission time: ${formatDateTime24(currentStudent.submittedAt)}`
+                    : `Verified from Mango Canvas: ${formatDateTime24(currentStudent.submittedAt)}`
+                "
+              >
+                <Calendar class="h-3 w-3 text-slate-400" />
+                Submitted {{ formatDateTime24(currentStudent.submittedAt) }}
+              </span>
+              <button
+                v-else
+                type="button"
+                data-testid="sync-canvas-time-btn"
+                class="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-slate-800/60 px-2 py-0.5 text-[11px] text-slate-400 hover:border-amber-500/40 hover:text-amber-300"
+                title="Archive timestamps only reflect download time. Click to sync exact submission timestamps from Mango Canvas."
+                @click="emit('open-canvas-sync')"
+              >
+                <Calendar class="h-3 w-3" />
+                Sync Canvas for submit time
+              </button>
+              <span
+                v-if="!isWrittenAssignment && currentStudent.execution"
                 class="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300"
               >
                 {{ currentStudent.execution.durationMs }}ms · exit
                 {{ currentStudent.execution.exitCode ?? '—' }}
               </span>
+              <span
+                v-if="currentStudent.attempt && currentStudent.attempt > 1"
+                class="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300"
+                title="Multiple submission attempts on Mango Canvas"
+              >
+                Attempt #{{ currentStudent.attempt }}
+              </span>
+              <span
+                v-if="currentStudent.canvasGroupName"
+                class="rounded bg-indigo-500/15 px-2 py-0.5 text-[11px] text-indigo-300"
+                title="Mango Canvas Group Submission"
+              >
+                Group: {{ currentStudent.canvasGroupName }}
+              </span>
             </div>
 
-            <div class="flex flex-wrap items-center gap-2">
+            <div v-if="!isWrittenAssignment" class="flex flex-wrap items-center gap-2">
               <select
                 v-if="currentStudent.detectedMainClasses.length > 0"
                 v-model="selectedMainClass"
@@ -624,7 +740,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
 
           <!-- Per-Student Rerun Overrides -->
           <div
-            v-if="showOverrides"
+            v-if="!isWrittenAssignment && showOverrides"
             class="mt-2.5 grid grid-cols-1 gap-2.5 rounded-lg border border-slate-800 bg-slate-950 p-2.5 sm:grid-cols-2"
           >
             <div>
@@ -663,9 +779,19 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
           </div>
         </div>
 
-        <!-- Collapsible stderr / timeout warning -->
-        <div
-          v-if="hasDiagnosticWarning"
+        <!-- Written / Handwriting Viewer -->
+        <WrittenViewer
+          v-if="isWrittenAssignment"
+          :assignment="assignment"
+          :student="currentStudent"
+          @open-settings="emit('open-settings')"
+        />
+
+        <!-- Coding Diff + Code Inspection -->
+        <template v-else>
+          <!-- Collapsible stderr / timeout warning -->
+          <div
+            v-if="hasDiagnosticWarning"
           class="border-b border-rose-500/30 bg-rose-950/35 px-4 py-2"
         >
           <button
@@ -913,6 +1039,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
             </div>
           </div>
         </div>
+        </template>
       </section>
 
       <!-- Right Pane: Evaluation & Mango Canvas Sync Dock -->
@@ -934,11 +1061,12 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
               <option value="CORRECT">CORRECT</option>
               <option value="PENDING">PENDING</option>
               <option value="REVIEWED">REVIEWED</option>
+              <option value="MISSING">MISSING</option>
               <option value="FIXING">FIXING</option>
               <option value="ZERO_LATE">ZERO_LATE</option>
-              <option value="COMPILE_ERROR">COMPILE_ERROR</option>
-              <option value="NO_MAIN">NO_MAIN</option>
-              <option value="COMPILED">COMPILED</option>
+              <option v-if="!isWrittenAssignment" value="COMPILE_ERROR">COMPILE_ERROR</option>
+              <option v-if="!isWrittenAssignment" value="NO_MAIN">NO_MAIN</option>
+              <option v-if="!isWrittenAssignment" value="COMPILED">COMPILED</option>
             </select>
             <p
               v-if="currentStudent.status === 'FIXING' && currentStudent.resubmissionDeadline"
@@ -968,33 +1096,116 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
             </div>
           </div>
 
+          <!-- Late Penalty Tier -->
+          <div
+            v-if="currentStudent.isCanvasLate || draftLateTier !== 'NONE'"
+            class="space-y-1.5 rounded-lg border border-rose-500/25 bg-rose-950/20 p-2.5"
+          >
+            <div class="flex items-center justify-between">
+              <span class="inline-flex items-center gap-1 text-[11px] font-semibold text-rose-200">
+                <Clock class="h-3 w-3" />
+                Late Judgement
+              </span>
+              <span
+                v-if="isVerifiedSubmittedAt(currentStudent)"
+                data-testid="late-submitted-at"
+                class="font-mono text-[10px] text-slate-400"
+                :title="`Submitted: ${formatDateTime24(currentStudent.submittedAt)}`"
+              >
+                {{ formatDateTime24(currentStudent.submittedAt) }}
+              </span>
+              <button
+                v-else
+                type="button"
+                class="text-[10px] text-slate-400 underline hover:text-amber-300"
+                @click="emit('open-canvas-sync')"
+              >
+                Sync Canvas time
+              </button>
+            </div>
+            <div class="grid grid-cols-3 gap-1">
+              <button
+                type="button"
+                class="rounded border px-1.5 py-1 text-[10px] font-medium transition-colors"
+                :class="
+                  draftLateTier === 'NONE'
+                    ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-200'
+                    : 'border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800'
+                "
+                @click="selectLateTier('NONE')"
+              >
+                Waive (0%)
+              </button>
+              <button
+                type="button"
+                class="rounded border px-1.5 py-1 text-[10px] font-medium transition-colors"
+                :class="
+                  draftLateTier === 'WEEK_1'
+                    ? 'border-amber-500/50 bg-amber-500/20 text-amber-200'
+                    : 'border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800'
+                "
+                @click="selectLateTier('WEEK_1')"
+              >
+                ≤1 wk (-25%)
+              </button>
+              <button
+                type="button"
+                class="rounded border px-1.5 py-1 text-[10px] font-medium transition-colors"
+                :class="
+                  draftLateTier === 'OVER_WEEK_1'
+                    ? 'border-rose-500/50 bg-rose-500/20 text-rose-200'
+                    : 'border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800'
+                "
+                @click="selectLateTier('OVER_WEEK_1')"
+              >
+                &gt;1 wk (-50%)
+              </button>
+            </div>
+          </div>
+
           <!-- Score Input -->
           <div>
-            <div class="mb-1.5 flex items-center justify-between">
+            <div class="mb-1.5 flex items-center justify-between gap-1">
               <label class="text-xs font-medium text-slate-300">
                 Score (0 – {{ assignment.maxScore }})
               </label>
-              <div class="flex gap-1">
+              <div class="flex flex-wrap gap-1">
                 <button
                   type="button"
-                  class="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800"
+                  class="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800"
                   @click="applyQuickScore(0)"
                 >
                   0
                 </button>
                 <button
                   type="button"
-                  class="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800"
+                  class="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800"
                   @click="applyQuickScore(0.5)"
                 >
                   Half
                 </button>
                 <button
                   type="button"
-                  class="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] text-emerald-300 hover:bg-slate-800"
+                  class="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[11px] text-emerald-300 hover:bg-slate-800"
                   @click="applyQuickScore(1)"
                 >
                   Full
+                </button>
+                <button
+                  type="button"
+                  class="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20"
+                  title="Deduct 25% from current score (or Max Score if blank)"
+                  @click="applyLateDeductionToDraft('WEEK_1')"
+                >
+                  -25%
+                </button>
+                <button
+                  type="button"
+                  class="rounded border border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20"
+                  title="Deduct 50% from current score (or Max Score if blank)"
+                  @click="applyLateDeductionToDraft('OVER_WEEK_1')"
+                >
+                  -50%
                 </button>
               </div>
             </div>
@@ -1003,7 +1214,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
               type="number"
               min="0"
               :max="assignment.maxScore"
-              step="0.5"
+              step="any"
               placeholder="Unscored"
               class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm font-semibold text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
             />
@@ -1020,7 +1231,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
             />
             <div class="mt-2 flex flex-wrap gap-1.5">
               <button
-                v-for="chip in PRESET_CHIPS"
+                v-for="chip in presetChips"
                 :key="chip"
                 type="button"
                 class="rounded-md border border-slate-700/80 bg-slate-950 px-2 py-1 text-[11px] text-slate-300 transition-colors hover:border-amber-500/50 hover:text-amber-200"

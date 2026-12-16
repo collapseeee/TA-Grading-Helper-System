@@ -34,3 +34,10 @@ export function combineLocalDateAndTime24(dateStr: string, timeStr: string): str
   if (Number.isNaN(dt.getTime())) return null;
   return dt.toISOString();
 }
+
+export function formatDateTime24(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '';
+  return `${toLocalDatePart(dt)} ${toLocalTime24Part(dt)}`;
+}

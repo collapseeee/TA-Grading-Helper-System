@@ -1,6 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AssignmentConfig, StudentSubmission } from '../../types';
+import { formatDateTime24 } from '../../utils/deadline';
 import GradingWorkspace from '../GradingWorkspace.vue';
 
 const mockApi = vi.hoisted(() => ({
@@ -12,6 +13,10 @@ const mockApi = vi.hoisted(() => ({
   getStudentFileUrl: vi.fn(
     (assignmentId: string, studentId: string, relPath: string) =>
       `/files/${assignmentId}/students/${studentId}/${relPath}`
+  ),
+  getAnswerKeyFileUrl: vi.fn(
+    (assignmentId: string, fileName: string) =>
+      `/files/${assignmentId}/answer-key/${encodeURIComponent(fileName)}`
   ),
 }));
 
@@ -288,5 +293,313 @@ describe('GradingWorkspace per-student display and save isolation', () => {
 
     expect(wrapper.text()).toContain('SAVED_NEW_CODE');
     expect(wrapper.text()).not.toContain('STUDENT_A_CODE');
+  });
+
+  it('displays late badges and updates score + late note when changing late tier on a CORRECT student', async () => {
+    const lateCorrect = makeStudent({
+      studentId: '692115003',
+      studentName: 'Carol',
+      isCanvasLate: true,
+      latePenaltyTier: 'WEEK_1',
+      status: 'CORRECT',
+      score: 7.5,
+      comment: '[Late submission: -25% (≤ 1 week)]',
+    });
+    const updatedCarol: StudentSubmission = {
+      ...lateCorrect,
+      latePenaltyTier: 'OVER_WEEK_1',
+      latePenaltyManual: true,
+      score: 5,
+      comment: '[Late submission: -50% (> 1 week)]',
+    };
+    mockApi.updateStudentGrade.mockResolvedValueOnce({ student: updatedCarol });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: ASSIGNMENT,
+        students: [lateCorrect],
+        selectedStudentId: '692115003',
+      },
+    });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('LATE -25%');
+    expect(wrapper.text()).toContain('Late Judgement');
+
+    const overWeekBtn = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('>1 wk (-50%)'));
+    await overWeekBtn!.trigger('click');
+    await flushPromises();
+
+    expect(mockApi.updateStudentGrade).toHaveBeenCalledWith('asg-1', '692115003', {
+      score: 5,
+      status: 'CORRECT',
+      comment: '[Late submission: -50% (> 1 week)]',
+      canvasSubmitted: false,
+      latePenaltyTier: 'OVER_WEEK_1',
+    });
+  });
+
+  it('applies -25% quick-deduct button on a PENDING student without double-deducting on save', async () => {
+    const latePending = makeStudent({
+      studentId: '692115004',
+      studentName: 'Dave',
+      isCanvasLate: true,
+      latePenaltyTier: 'WEEK_1',
+      status: 'PENDING',
+      score: null,
+      comment: '',
+    });
+    mockApi.updateStudentGrade.mockResolvedValueOnce({
+      student: {
+        ...latePending,
+        status: 'REVIEWED',
+        score: 6,
+        comment: '[Late submission: -25% (≤ 1 week)]',
+      },
+    });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: ASSIGNMENT,
+        students: [latePending],
+        selectedStudentId: '692115004',
+      },
+    });
+    await flushPromises();
+
+    await wrapper.find('input[type="number"]').setValue('8');
+    const deduct25Btn = wrapper
+      .findAll('button')
+      .find((b) => b.text().trim() === '-25%');
+    await deduct25Btn!.trigger('click');
+
+    const scoreEl = wrapper.find('input[type="number"]').element as HTMLInputElement;
+    const commentEl = wrapper.find('textarea[placeholder*="Feedback"]')
+      .element as HTMLTextAreaElement;
+    expect(scoreEl.value).toBe('6');
+    expect(commentEl.value).toBe('[Late submission: -25% (≤ 1 week)]');
+
+    const saveBtn = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Save Grade & Comment'));
+    await saveBtn!.trigger('click');
+    await flushPromises();
+
+    expect(mockApi.updateStudentGrade).toHaveBeenCalledWith('asg-1', '692115004', {
+      score: 6,
+      status: 'PENDING',
+      comment: '[Late submission: -25% (≤ 1 week)]',
+      canvasSubmitted: false,
+      latePenaltyTier: 'WEEK_1',
+    });
+  });
+
+  it('displays verified Canvas/resubmit 24h date-time and hides unverified file_mtime timestamps behind Sync Canvas CTA', async () => {
+    const onTimeIso = '2026-12-08T14:05:00.000Z';
+    const lateIso = '2026-12-11T16:45:00.000Z';
+    const fileMtimeIso = '2026-12-16T09:20:52.000Z';
+    const expectedOnTime = formatDateTime24(onTimeIso);
+    const expectedLate = formatDateTime24(lateIso);
+
+    expect(expectedOnTime).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+    expect(expectedLate).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+
+    const onTimeStudent = makeStudent({
+      studentId: '692115010',
+      studentName: 'OnTime',
+      submittedAt: onTimeIso,
+      submittedAtSource: 'canvas_api',
+    });
+    const lateStudent = makeStudent({
+      studentId: '692115011',
+      studentName: 'LateOne',
+      isCanvasLate: true,
+      latePenaltyTier: 'WEEK_1',
+      submittedAt: lateIso,
+      submittedAtSource: 'canvas_api',
+    });
+    const unverifiedFileTimeStudent = makeStudent({
+      studentId: '692115012',
+      studentName: 'ArchiveOnlyTime',
+      submittedAt: fileMtimeIso,
+      submittedAtSource: 'file_mtime',
+    });
+    const missingTimeStudent = makeStudent({
+      studentId: '692115013',
+      studentName: 'NoTime',
+      submittedAt: null,
+    });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: ASSIGNMENT,
+        students: [onTimeStudent, lateStudent, unverifiedFileTimeStudent, missingTimeStudent],
+        selectedStudentId: '692115010',
+      },
+    });
+    await flushPromises();
+
+    // Sidebar only renders verified canvas_api / resubmit timestamps (never misleading file_mtime)
+    const sidebarTimestamps = wrapper.findAll('[data-testid="sidebar-submitted-at"]').map((n) => n.text().trim());
+    expect(sidebarTimestamps).toEqual([expectedOnTime, expectedLate]);
+
+    // Toolbar displays verified submitted date and time for on-time student
+    expect(wrapper.get('[data-testid="student-submitted-at"]').text()).toContain(`Submitted ${expectedOnTime}`);
+    expect(wrapper.find('[data-testid="sync-canvas-time-btn"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="late-submitted-at"]').exists()).toBe(false);
+
+    // Switch to late student -> toolbar + Late Judgement both display 24h date and time
+    await wrapper.setProps({ selectedStudentId: '692115011' });
+    await flushPromises();
+
+    expect(wrapper.get('[data-testid="student-submitted-at"]').text()).toContain(`Submitted ${expectedLate}`);
+    expect(wrapper.get('[data-testid="late-submitted-at"]').text().trim()).toBe(expectedLate);
+
+    // Switch to student with only archive file_mtime -> hides unverified timestamp & shows Sync Canvas CTA
+    await wrapper.setProps({ selectedStudentId: '692115012' });
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="student-submitted-at"]').exists()).toBe(false);
+    const syncBtn = wrapper.get('[data-testid="sync-canvas-time-btn"]');
+    await syncBtn.trigger('click');
+    expect(wrapper.emitted('open-canvas-sync')).toBeTruthy();
+
+    // Switch to student without submittedAt -> badge omitted cleanly, Sync Canvas CTA shown
+    await wrapper.setProps({ selectedStudentId: '692115013' });
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="student-submitted-at"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="sync-canvas-time-btn"]').exists()).toBe(true);
+  });
+
+  it('renders WrittenViewer with PDF, rotatable handwriting images, Canvas text entry, and MISSING state for written assignments', async () => {
+    const writtenAssignment: AssignmentConfig = {
+      ...ASSIGNMENT,
+      id: 'written-1',
+      name: 'Handwriting Exercise 1',
+      assignmentType: 'written',
+      expectedOutput: '',
+      answerKeyText: 'Step 1: Apply Bayes theorem\nStep 2: P(A|B) = 0.75',
+      answerKeyFiles: ['key-solution.pdf', 'key-diagram.png'],
+    };
+
+    const studentFiles = makeStudent({
+      studentId: '692115020',
+      studentName: 'Handwriter',
+      status: 'PENDING',
+      javaFiles: [],
+      imageFiles: ['page1.jpg'],
+      pdfFiles: ['solutions.pdf'],
+      submittedAt: '2026-12-09T10:00:00.000Z',
+      submittedAtSource: 'canvas_api',
+      execution: null,
+    });
+
+    const studentText = makeStudent({
+      studentId: '692115021',
+      studentName: 'TextSubmitter',
+      status: 'PENDING',
+      javaFiles: [],
+      imageFiles: [],
+      pdfFiles: [],
+      submittedText: 'Written explanation line 1',
+      execution: null,
+    });
+
+    const studentMissing = makeStudent({
+      studentId: '692115022',
+      studentName: 'NoSubmit',
+      status: 'MISSING',
+      javaFiles: [],
+      imageFiles: [],
+      pdfFiles: [],
+      execution: null,
+    });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: writtenAssignment,
+        students: [studentFiles, studentText, studentMissing],
+        selectedStudentId: '692115020',
+      },
+    });
+    await flushPromises();
+
+    // WrittenViewer renders with side-by-side Answer Key pane and Java Re-run / Expected Outcome diff are hidden
+    expect(wrapper.find('[data-testid="written-viewer"]').exists()).toBe(true);
+    expect(wrapper.text()).not.toContain('Expected Outcome');
+    expect(wrapper.text()).not.toContain('Re-run');
+
+    expect(wrapper.find('[data-testid="student-answer-pane"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="answer-key-pane"]').exists()).toBe(true);
+    // Student Answer must appear on the left/first, Answer Key on the right/second
+    const sectionTestIds = wrapper
+      .findAll('[data-testid="written-viewer"] section')
+      .map((s) => s.attributes('data-testid'));
+    expect(sectionTestIds).toEqual(['student-answer-pane', 'answer-key-pane']);
+    // Key Text AND first uploaded key file render simultaneously on initial mount alongside Student Answer
+    expect(wrapper.get('[data-testid="answer-key-text"]').text()).toContain(
+      'Step 1: Apply Bayes theorem'
+    );
+    expect(wrapper.get('[data-testid="answer-key-pdf-frame"]').attributes('src')).toBe(
+      '/files/written-1/answer-key/key-solution.pdf'
+    );
+    expect(wrapper.get('[data-testid="written-pdf-frame"]').attributes('src')).toBe(
+      '/files/written-1/students/692115020/solutions.pdf'
+    );
+
+    // Switching key file tab renders image while keeping Key Text visible
+    const keyImgTab = wrapper
+      .findAll('[data-testid="answer-key-pane"] button')
+      .find((b) => b.text().includes('key-diagram.png'));
+    await keyImgTab!.trigger('click');
+    expect(wrapper.get('[data-testid="answer-key-image"]').attributes('src')).toBe(
+      '/files/written-1/answer-key/key-diagram.png'
+    );
+    expect(wrapper.get('[data-testid="answer-key-text"]').text()).toContain(
+      'Step 1: Apply Bayes theorem'
+    );
+
+    // Toggle split layout mode (Side-by-Side <-> Top / Bottom)
+    const layoutBtn = wrapper.get('[data-testid="toggle-key-layout-btn"]');
+    expect(layoutBtn.text()).toContain('Side-by-Side');
+    await layoutBtn.trigger('click');
+    expect(layoutBtn.text()).toContain('Top / Bottom');
+    await layoutBtn.trigger('click');
+    expect(layoutBtn.text()).toContain('Side-by-Side');
+
+    // Toggle Answer Key visibility
+    await wrapper.get('[data-testid="toggle-answer-key-btn"]').trigger('click');
+    expect(wrapper.find('[data-testid="answer-key-pane"]').exists()).toBe(false);
+    await wrapper.get('[data-testid="toggle-answer-key-btn"]').trigger('click');
+    expect(wrapper.find('[data-testid="answer-key-pane"]').exists()).toBe(true);
+
+    // Edit Key emits open-settings
+    await wrapper.get('[data-testid="edit-answer-key-btn"]').trigger('click');
+    expect(wrapper.emitted('open-settings')).toBeTruthy();
+
+    // Switch to handwriting image tab & test rotation button
+    const imgTab = wrapper.findAll('button').find((b) => b.text().includes('page1.jpg'));
+    await imgTab!.trigger('click');
+    await flushPromises();
+
+    await wrapper.get('[data-testid="rotate-right-btn"]').trigger('click');
+    expect(wrapper.get('[data-testid="written-image"]').attributes('style')).toContain(
+      'rotate(90deg)'
+    );
+
+    // Text submission renders safely
+    await wrapper.setProps({ selectedStudentId: '692115021' });
+    await flushPromises();
+    expect(wrapper.get('[data-testid="written-canvas-text"]').text()).toContain(
+      'Written explanation line 1'
+    );
+
+    // MISSING submission shows empty/missing notice
+    await wrapper.setProps({ selectedStudentId: '692115022' });
+    await flushPromises();
+    expect(wrapper.find('[data-testid="written-missing-state"]').exists()).toBe(true);
   });
 });
