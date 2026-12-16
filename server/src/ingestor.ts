@@ -1,5 +1,7 @@
 import AdmZip from 'adm-zip';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { getStudentRawDir } from './store.js';
 import type { StudentSubmission } from './types.js';
@@ -209,42 +211,195 @@ async function writeSafeFile(baseDir: string, relPath: string, content: Buffer):
   await fs.writeFile(target, content);
 }
 
-async function extractZipBufferRecursively(
-  zipBuffer: Buffer,
+const ARCHIVE_EXTENSIONS = ['.zip', '.rar', '.7z', '.tar', '.tgz', '.tar.gz', '.tbz2', '.tar.bz2'];
+
+export function isArchiveFilename(name: string): boolean {
+  const lower = name.toLowerCase();
+  return ARCHIVE_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+
+export function detectArchiveMagic(buf: Buffer): 'zip' | 'rar' | '7z' | null {
+  if (buf.length < 4) return null;
+  // ZIP: PK\x03\x04, PK\x05\x06, PK\x07\x08
+  if (
+    buf[0] === 0x50 &&
+    buf[1] === 0x4b &&
+    ((buf[2] === 0x03 && buf[3] === 0x04) ||
+      (buf[2] === 0x05 && buf[3] === 0x06) ||
+      (buf[2] === 0x07 && buf[3] === 0x08))
+  ) {
+    return 'zip';
+  }
+  // RAR4 / RAR5: Rar!\x1a\x07
+  if (
+    buf.length >= 6 &&
+    buf[0] === 0x52 &&
+    buf[1] === 0x61 &&
+    buf[2] === 0x72 &&
+    buf[3] === 0x21 &&
+    buf[4] === 0x1a &&
+    buf[5] === 0x07
+  ) {
+    return 'rar';
+  }
+  // 7z: 7z\xbc\xaf\x27\x1c
+  if (
+    buf.length >= 6 &&
+    buf[0] === 0x37 &&
+    buf[1] === 0x7a &&
+    buf[2] === 0xbc &&
+    buf[3] === 0xaf &&
+    buf[4] === 0x27 &&
+    buf[5] === 0x1c
+  ) {
+    return '7z';
+  }
+  return null;
+}
+
+function getSafeArchiveExt(fileNameHint: string): string {
+  const lower = fileNameHint.toLowerCase();
+  for (const ext of ARCHIVE_EXTENSIONS) {
+    if (lower.endsWith(ext)) return ext;
+  }
+  return '.zip';
+}
+
+function runBsdtarExtract(archivePath: string, outDir: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const child = spawn('tar', ['-xf', archivePath, '-C', outDir], {
+      windowsHide: true,
+    });
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Ignore
+      }
+      resolve(false);
+    }, 15_000);
+
+    child.on('error', () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve(code === 0);
+    });
+  });
+}
+
+async function extractWithBsdtar(
+  archiveBuffer: Buffer,
+  fileNameHint: string,
   destDir: string,
+  subPrefix: string,
+  depth: number
+): Promise<boolean> {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'taghs-arc-'));
+  try {
+    const ext = getSafeArchiveExt(fileNameHint);
+    const archivePath = path.join(tmpDir, `archive${ext}`);
+    const outDir = path.join(tmpDir, 'out');
+    await fs.mkdir(outDir, { recursive: true });
+    await fs.writeFile(archivePath, archiveBuffer);
+
+    const ok = await runBsdtarExtract(archivePath, outDir);
+    if (!ok) return false;
+
+    const extractedFiles = await collectFilesRecursive(outDir);
+    if (extractedFiles.length === 0) return false;
+
+    for (const rel of extractedFiles) {
+      const normalizedRel = rel.replace(/\\/g, '/');
+      const combinedRel = subPrefix ? `${subPrefix}/${normalizedRel}` : normalizedRel;
+      if (isIgnoredPath(combinedRel)) continue;
+
+      const safeRel = sanitizeSafeRelativePath(combinedRel);
+      if (!safeRel) continue;
+
+      const data = await fs.readFile(path.join(outDir, rel));
+      if (isArchiveFilename(safeRel) || detectArchiveMagic(data) !== null) {
+        const parentDir = path.posix.dirname(safeRel);
+        const nextPrefix = parentDir === '.' ? '' : parentDir;
+        await extractArchiveBufferRecursively(data, destDir, safeRel, nextPrefix, depth + 1);
+      } else {
+        await writeSafeFile(destDir, safeRel, data);
+      }
+    }
+    return true;
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function extractArchiveBufferRecursively(
+  archiveBuffer: Buffer,
+  destDir: string,
+  fileNameHint = 'archive.zip',
   subPrefix = '',
   depth = 0
-): Promise<void> {
-  if (depth > 10) return;
+): Promise<boolean> {
+  if (depth > 10 || archiveBuffer.length === 0) return false;
 
-  let zip: AdmZip;
-  try {
-    zip = new AdmZip(zipBuffer);
-  } catch {
-    // Corrupted or non-zip file: skip safely
-    return;
-  }
+  const magic = detectArchiveMagic(archiveBuffer);
+  const lowerHint = fileNameHint.toLowerCase();
+  const tryAdmZipFirst =
+    (lowerHint.endsWith('.zip') && magic !== 'rar' && magic !== '7z') || magic === 'zip';
 
-  const entries = zip.getEntries();
-  for (const entry of entries) {
-    if (entry.isDirectory) continue;
-    const entryName = entry.entryName.replace(/\\/g, '/');
-    const combinedRel = subPrefix ? `${subPrefix}/${entryName}` : entryName;
+  if (tryAdmZipFirst) {
+    let hadError = false;
+    let extractedCount = 0;
 
-    if (isIgnoredPath(combinedRel)) continue;
+    try {
+      const zip = new AdmZip(archiveBuffer);
+      const entries = zip.getEntries();
+      for (const entry of entries) {
+        if (entry.isDirectory) continue;
+        const entryName = entry.entryName.replace(/\\/g, '/');
+        const combinedRel = subPrefix ? `${subPrefix}/${entryName}` : entryName;
 
-    const safeRel = sanitizeSafeRelativePath(combinedRel);
-    if (!safeRel) continue;
+        if (isIgnoredPath(combinedRel)) continue;
 
-    const data = entry.getData();
-    if (safeRel.toLowerCase().endsWith('.zip')) {
-      const parentDir = path.posix.dirname(safeRel);
-      const nextPrefix = parentDir === '.' ? '' : parentDir;
-      await extractZipBufferRecursively(data, destDir, nextPrefix, depth + 1);
-    } else {
-      await writeSafeFile(destDir, safeRel, data);
+        const safeRel = sanitizeSafeRelativePath(combinedRel);
+        if (!safeRel) continue;
+
+        let data: Buffer;
+        try {
+          data = entry.getData();
+        } catch {
+          hadError = true;
+          continue;
+        }
+
+        if (isArchiveFilename(safeRel) || detectArchiveMagic(data) !== null) {
+          const parentDir = path.posix.dirname(safeRel);
+          const nextPrefix = parentDir === '.' ? '' : parentDir;
+          const nestedOk = await extractArchiveBufferRecursively(
+            data,
+            destDir,
+            safeRel,
+            nextPrefix,
+            depth + 1
+          );
+          if (nestedOk) extractedCount++;
+        } else {
+          await writeSafeFile(destDir, safeRel, data);
+          extractedCount++;
+        }
+      }
+    } catch {
+      hadError = true;
+    }
+
+    if (!hadError && extractedCount > 0) {
+      return true;
     }
   }
+
+  // Fallback for .rar, .7z, .tar.gz, misnamed archives, or ZIP methods unsupported by AdmZip
+  return extractWithBsdtar(archiveBuffer, fileNameHint, destDir, subPrefix, depth);
 }
 
 async function collectFilesRecursive(dir: string, prefix = ''): Promise<string[]> {
@@ -502,8 +657,16 @@ export async function ingestSubmissionEntries(
     const rawDir = getStudentRawDir(assignmentId, studentId);
     await fs.mkdir(rawDir, { recursive: true });
 
-    if (actualName.toLowerCase().endsWith('.zip')) {
-      await extractZipBufferRecursively(entry.buffer, rawDir);
+    if (isArchiveFilename(actualName) || detectArchiveMagic(entry.buffer) !== null) {
+      const ok = await extractArchiveBufferRecursively(entry.buffer, rawDir, actualName);
+      if (!ok) {
+        const note = `[System: Failed to extract archive "${path.posix.basename(actualName)}" — archive may be corrupt, encrypted, or unsupported]`;
+        if (!students[studentId].comment.includes(note)) {
+          students[studentId].comment = students[studentId].comment.trim()
+            ? `${students[studentId].comment.trim()}\n${note}`
+            : note;
+        }
+      }
     } else {
       await writeSafeFile(rawDir, actualName, entry.buffer);
     }
@@ -563,8 +726,8 @@ export async function ingestStudentResubmission(
     const parsed = parseCanvasEntryPath(original);
     const targetName = parsed ? parsed.actualName : path.posix.basename(original);
 
-    if (targetName.toLowerCase().endsWith('.zip')) {
-      await extractZipBufferRecursively(file.buffer, rawDir);
+    if (isArchiveFilename(targetName) || detectArchiveMagic(file.buffer) !== null) {
+      await extractArchiveBufferRecursively(file.buffer, rawDir, targetName);
     } else {
       await writeSafeFile(rawDir, targetName, file.buffer);
     }

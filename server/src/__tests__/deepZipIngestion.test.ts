@@ -1,12 +1,16 @@
 import AdmZip from 'adm-zip';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { app } from '../index.js';
 import type { AppStatePayload } from '../types.js';
+
+const execFileAsync = promisify(execFile);
 
 let tmpWorkspaceDir = '';
 let server: Server;
@@ -179,5 +183,87 @@ public class Main {
     // 4. .java inside build/ preserved, .class ignored, duplicate Main.java prefers src/Main.java without javac error
     expect(byId['692115004'].status).toBe('CORRECT');
     expect(byId['692115004'].score).toBe(10);
+  }, 30_000);
+
+  it('handles .zip -> folder -> .java, .tar.gz archives, misnamed archives via bsdtar fallback, and flags corrupt archives', async () => {
+    const scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'taghs-tgz-build-'));
+    try {
+      const folderDir = path.join(scratch, 'folder', 'sub');
+      await fs.mkdir(folderDir, { recursive: true });
+      await fs.writeFile(
+        path.join(folderDir, 'Main.java'),
+        `public class Main {
+  public static void main(String[] args) {
+    System.out.println("TAR_OK");
+  }
+}
+`,
+        'utf-8'
+      );
+
+      const tgzPath = path.join(scratch, 'student.tar.gz');
+      await execFileAsync('tar', ['-czf', tgzPath, '-C', scratch, 'folder']);
+      const tgzBuf = await fs.readFile(tgzPath);
+
+      const outer = new AdmZip();
+
+      // A. Direct .zip -> folder -> .java (no package, no sibling files)
+      const simpleZip = new AdmZip();
+      simpleZip.addFile(
+        'LabFolder/Main.java',
+        Buffer.from(
+          `public class Main {
+  public static void main(String[] args) {
+    System.out.println("TAR_OK");
+  }
+}
+`,
+          'utf-8'
+        )
+      );
+      outer.addFile('submissions/692115009_109_209_Lab.zip', simpleZip.toBuffer());
+
+      // B. Student submitted .tar.gz archive
+      outer.addFile('submissions/692115010TarUser_110_210_Work.tar.gz', tgzBuf);
+
+      // C. Student submitted a .tar.gz buffer renamed as .zip (AdmZip fails -> bsdtar fallback)
+      outer.addFile('submissions/692115011Misnamed_111_211_Misnamed.zip', tgzBuf);
+
+      // D. Corrupt archive -> explicit extraction warning in comment
+      outer.addFile(
+        'submissions/692115012Corrupt_112_212_Broken.zip',
+        Buffer.from('NOT_A_REAL_ARCHIVE_PAYLOAD', 'utf-8')
+      );
+
+      const form = new FormData();
+      form.append('name', 'Archive Fallback Lab');
+      form.append('dueDate', new Date().toISOString());
+      form.append('maxScore', '10');
+      form.append('expectedOutput', 'TAR_OK');
+      form.append('cliArgs', '');
+      form.append('stdinInput', '');
+      form.append('timeoutMs', '5000');
+      form.append('normalizeWhitespace', 'true');
+      form.append('submissionZip', new Blob([outer.toBuffer()]), 'submissions.zip');
+
+      const res = await fetch(`${baseUrl}/api/setup`, { method: 'POST', body: form });
+      expect(res.status).toBe(200);
+      const state = (await res.json()) as AppStatePayload;
+      const byId = Object.fromEntries(state.students.map((s) => [s.studentId, s]));
+
+      expect(byId['692115009'].javaFiles).toEqual(['Main.java']);
+      expect(byId['692115009'].status).toBe('CORRECT');
+
+      expect(byId['692115010'].javaFiles).toEqual(['Main.java']);
+      expect(byId['692115010'].status).toBe('CORRECT');
+
+      expect(byId['692115011'].javaFiles).toEqual(['Main.java']);
+      expect(byId['692115011'].status).toBe('CORRECT');
+
+      expect(byId['692115012'].status).toBe('COMPILE_ERROR');
+      expect(byId['692115012'].comment).toContain('Failed to extract archive');
+    } finally {
+      await fs.rm(scratch, { recursive: true, force: true });
+    }
   }, 30_000);
 });
