@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+import net from 'node:net';
 import {
   applyLatePenalty,
   resolveLatePenaltyTier,
@@ -5,6 +7,8 @@ import {
 } from './evaluator.js';
 import type {
   AssignmentConfig,
+  CanvasAssignmentSummary,
+  CanvasCourseSummary,
   CanvasSyncSummary,
   GradesDatabase,
   StudentSubmission,
@@ -27,14 +31,36 @@ export interface CanvasRemoteUser {
   integration_id?: string | null;
 }
 
+export interface CanvasRemoteAttachment {
+  id: number | string;
+  filename?: string | null;
+  display_name?: string | null;
+  'content-type'?: string | null;
+  content_type?: string | null;
+  size?: number | null;
+  url: string;
+}
+
+export interface CanvasRemoteGroup {
+  id?: number | string;
+  name?: string | null;
+}
+
 export interface CanvasRemoteSubmission {
   id?: number | string;
   user_id: number | string;
+  attempt?: number | null;
+  submission_type?: string | null;
+  body?: string | null;
+  url?: string | null;
+  missing?: boolean;
   submitted_at?: string | null;
   late?: boolean;
   seconds_late?: number | null;
   workflow_state?: string;
   user?: CanvasRemoteUser | null;
+  group?: CanvasRemoteGroup | null;
+  attachments?: CanvasRemoteAttachment[];
 }
 
 export class CanvasSyncError extends Error {
@@ -45,6 +71,69 @@ export class CanvasSyncError extends Error {
     this.name = 'CanvasSyncError';
     this.statusCode = statusCode;
   }
+}
+
+export function parseCanvasBaseUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw new CanvasSyncError('Mango Canvas base URL is required.', 400);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new CanvasSyncError(
+      'Invalid Mango Canvas base URL. Example: https://mango.cmu.ac.th',
+      400
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new CanvasSyncError('Canvas URL must not contain embedded credentials.', 400);
+  }
+  const isLocalhost =
+    parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLocalhost)) {
+    throw new CanvasSyncError(
+      'Canvas URL must use HTTPS (HTTP is only permitted for localhost testing).',
+      400
+    );
+  }
+  return parsed.origin;
+}
+
+function isLocalHostname(hostname: string): boolean {
+  const h = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  return h === 'localhost' || h.endsWith('.localhost') || h === '127.0.0.1' || h === '::1';
+}
+
+export function isBlockedPrivateHost(hostname: string): boolean {
+  const clean = hostname.replace(/^\[|\]$/g, '').toLowerCase().trim();
+  if (!clean) return true;
+  if (clean === 'localhost' || clean.endsWith('.localhost')) return true;
+
+  const ipv4Candidate = clean.startsWith('::ffff:') ? clean.slice(7) : clean;
+  if (net.isIPv4(ipv4Candidate)) {
+    const [a, b] = ipv4Candidate.split('.').map(Number);
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+
+  if (net.isIPv6(clean)) {
+    if (clean === '::' || clean === '::1') return true;
+    const firstHex = clean.split(':')[0] || '';
+    const val = parseInt(firstHex, 16);
+    if (!Number.isNaN(val)) {
+      if ((val & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+      if ((val & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    }
+    return false;
+  }
+
+  return false;
 }
 
 export function parseCanvasAssignmentUrl(rawUrl: string): ParsedCanvasAssignmentUrl {
@@ -144,6 +233,10 @@ export function parseNextLinkHeader(
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function fetchSameOriginJson(
   url: string,
   expectedOrigin: string,
@@ -151,8 +244,9 @@ async function fetchSameOriginJson(
   fetchImpl: typeof fetch
 ): Promise<{ data: unknown; linkHeader: string | null }> {
   let currentUrl = url;
+  let rateLimitRetries = 0;
 
-  for (let hop = 0; hop <= 3; hop++) {
+  for (let hop = 0; hop <= 5; hop++) {
     const parsed = new URL(currentUrl);
     if (parsed.origin !== expectedOrigin) {
       throw new CanvasSyncError('Refused cross-origin request while contacting Canvas.', 502);
@@ -179,7 +273,7 @@ async function fetchSameOriginJson(
       if (!location) {
         throw new CanvasSyncError(`Canvas returned redirect (${res.status}) without Location.`, 502);
       }
-      if (hop === 3) {
+      if (hop === 5) {
         throw new CanvasSyncError('Too many redirects while contacting Mango Canvas.', 502);
       }
       let nextUrl: URL;
@@ -195,6 +289,21 @@ async function fetchSameOriginJson(
         );
       }
       currentUrl = nextUrl.toString();
+      continue;
+    }
+
+    const rateRemaining = res.headers.get('x-rate-limit-remaining');
+    const isRateLimited =
+      res.status === 429 ||
+      (res.status === 403 && rateRemaining !== null && Number(rateRemaining) <= 0);
+    if (isRateLimited && rateLimitRetries < 2) {
+      rateLimitRetries++;
+      const retryAfterSec = Number(res.headers.get('retry-after'));
+      const waitMs =
+        Number.isFinite(retryAfterSec) && retryAfterSec > 0
+          ? Math.min(retryAfterSec * 1000, 5000)
+          : 500 * rateLimitRetries;
+      await sleep(waitMs);
       continue;
     }
 
@@ -258,7 +367,7 @@ export async function fetchCanvasSubmissions(params: {
   let nextUrl: string | null =
     `${expectedOrigin}/api/v1/courses/${encodeURIComponent(params.courseId)}` +
     `/assignments/${encodeURIComponent(params.canvasAssignmentId)}` +
-    `/submissions?include[]=user&per_page=100`;
+    `/submissions?include[]=user&include[]=group&per_page=100`;
 
   const maxPages = 20;
   for (let page = 0; page < maxPages && nextUrl; page++) {
@@ -283,6 +392,324 @@ export async function fetchCanvasSubmissions(params: {
   }
 
   return results;
+}
+
+const TEACHING_ROLES = new Set(['ta', 'teacher', 'designer']);
+
+export async function fetchCanvasCourses(params: {
+  baseUrl: string;
+  apiToken: string;
+  fetchImpl?: typeof fetch;
+}): Promise<CanvasCourseSummary[]> {
+  const token = params.apiToken.trim();
+  if (!token) {
+    throw new CanvasSyncError('Canvas personal access token is required.', 400);
+  }
+
+  const fetchFn = params.fetchImpl ?? fetch;
+  const expectedOrigin = parseCanvasBaseUrl(params.baseUrl);
+  const all: CanvasCourseSummary[] = [];
+
+  let nextUrl: string | null =
+    `${expectedOrigin}/api/v1/courses?enrollment_state=active&include[]=enrollments&include[]=term&per_page=100`;
+
+  for (let page = 0; page < 10 && nextUrl; page++) {
+    const { data, linkHeader } = await fetchSameOriginJson(
+      nextUrl,
+      expectedOrigin,
+      token,
+      fetchFn
+    );
+    if (!Array.isArray(data)) {
+      throw new CanvasSyncError('Unexpected response shape from Canvas courses API.', 502);
+    }
+
+    for (const item of data) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      if (rec.id === undefined || rec.id === null) continue;
+      const rawEnrollments = Array.isArray(rec.enrollments) ? rec.enrollments : [];
+      const roles = rawEnrollments
+        .map((e) => (e && typeof e === 'object' ? String((e as Record<string, unknown>).type || '').toLowerCase() : ''))
+        .filter(Boolean);
+
+      const term =
+        rec.term && typeof rec.term === 'object'
+          ? String((rec.term as Record<string, unknown>).name || '').trim() || null
+          : null;
+
+      all.push({
+        id: String(rec.id),
+        name: String(rec.name || rec.course_code || `Course ${rec.id}`),
+        courseCode: String(rec.course_code || ''),
+        termName: term,
+        roles,
+      });
+    }
+
+    nextUrl = parseNextLinkHeader(linkHeader, expectedOrigin);
+  }
+
+  const teaching = all.filter(
+    (c) => c.roles.length === 0 || c.roles.some((r) => TEACHING_ROLES.has(r))
+  );
+  return teaching.length > 0 ? teaching : all;
+}
+
+export async function fetchCanvasAssignments(params: {
+  baseUrl: string;
+  courseId: string;
+  apiToken: string;
+  fetchImpl?: typeof fetch;
+}): Promise<CanvasAssignmentSummary[]> {
+  const token = params.apiToken.trim();
+  if (!token) {
+    throw new CanvasSyncError('Canvas personal access token is required.', 400);
+  }
+
+  const fetchFn = params.fetchImpl ?? fetch;
+  const expectedOrigin = parseCanvasBaseUrl(params.baseUrl);
+  const results: CanvasAssignmentSummary[] = [];
+
+  let nextUrl: string | null =
+    `${expectedOrigin}/api/v1/courses/${encodeURIComponent(params.courseId)}/assignments?per_page=100`;
+
+  for (let page = 0; page < 10 && nextUrl; page++) {
+    const { data, linkHeader } = await fetchSameOriginJson(
+      nextUrl,
+      expectedOrigin,
+      token,
+      fetchFn
+    );
+    if (!Array.isArray(data)) {
+      throw new CanvasSyncError('Unexpected response shape from Canvas assignments API.', 502);
+    }
+
+    for (const item of data) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      if (rec.id === undefined || rec.id === null) continue;
+      const id = String(rec.id);
+      const pts = Number(rec.points_possible);
+      results.push({
+        id,
+        courseId: String(params.courseId),
+        name: String(rec.name || `Assignment ${id}`),
+        dueAt: typeof rec.due_at === 'string' && rec.due_at ? rec.due_at : null,
+        pointsPossible: Number.isFinite(pts) && pts > 0 ? pts : null,
+        submissionTypes: Array.isArray(rec.submission_types)
+          ? rec.submission_types.map((s) => String(s))
+          : [],
+        htmlUrl:
+          typeof rec.html_url === 'string' && rec.html_url
+            ? rec.html_url
+            : `${expectedOrigin}/courses/${encodeURIComponent(params.courseId)}/assignments/${encodeURIComponent(id)}`,
+      });
+    }
+
+    nextUrl = parseNextLinkHeader(linkHeader, expectedOrigin);
+  }
+
+  return results;
+}
+
+export async function fetchCanvasAssignmentDetail(params: {
+  baseUrl: string;
+  courseId: string;
+  canvasAssignmentId: string;
+  apiToken: string;
+  fetchImpl?: typeof fetch;
+}): Promise<CanvasAssignmentSummary> {
+  const token = params.apiToken.trim();
+  if (!token) {
+    throw new CanvasSyncError('Canvas personal access token is required.', 400);
+  }
+
+  const fetchFn = params.fetchImpl ?? fetch;
+  const expectedOrigin = parseCanvasBaseUrl(params.baseUrl);
+  const url =
+    `${expectedOrigin}/api/v1/courses/${encodeURIComponent(params.courseId)}` +
+    `/assignments/${encodeURIComponent(params.canvasAssignmentId)}`;
+
+  const { data } = await fetchSameOriginJson(url, expectedOrigin, token, fetchFn);
+  if (!data || typeof data !== 'object') {
+    throw new CanvasSyncError('Unexpected response shape from Canvas assignment API.', 502);
+  }
+  const rec = data as Record<string, unknown>;
+  const id = String(rec.id ?? params.canvasAssignmentId);
+  const pts = Number(rec.points_possible);
+  return {
+    id,
+    courseId: String(params.courseId),
+    name: String(rec.name || `Assignment ${id}`),
+    dueAt: typeof rec.due_at === 'string' && rec.due_at ? rec.due_at : null,
+    pointsPossible: Number.isFinite(pts) && pts > 0 ? pts : null,
+    submissionTypes: Array.isArray(rec.submission_types)
+      ? rec.submission_types.map((s) => String(s))
+      : [],
+    htmlUrl: `${expectedOrigin}/courses/${encodeURIComponent(params.courseId)}/assignments/${encodeURIComponent(id)}`,
+  };
+}
+
+export const DEFAULT_MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+
+export async function downloadCanvasAttachmentSafe(params: {
+  url: string;
+  expectedCanvasOrigin: string;
+  apiToken: string;
+  maxBytes?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<{
+  buffer: Buffer;
+  sha256: string;
+  contentType: string;
+  sizeBytes: number;
+}> {
+  const token = params.apiToken.trim();
+  if (!token) {
+    throw new CanvasSyncError('Canvas personal access token is required.', 400);
+  }
+
+  const maxBytes = params.maxBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES;
+  const fetchFn = params.fetchImpl ?? fetch;
+  const canvasUrl = new URL(params.expectedCanvasOrigin);
+  const canvasOrigin = canvasUrl.origin;
+  const allowLocalTestHttp =
+    canvasUrl.protocol === 'http:' && isLocalHostname(canvasUrl.hostname);
+
+  let currentUrl: URL;
+  try {
+    currentUrl = new URL(params.url, canvasOrigin);
+  } catch {
+    throw new CanvasSyncError('Canvas returned an invalid attachment URL.', 502);
+  }
+
+  for (let hop = 0; hop <= 5; hop++) {
+    if (currentUrl.username || currentUrl.password) {
+      throw new CanvasSyncError('Refused attachment URL containing embedded credentials.', 502);
+    }
+
+    const isCanvasOrigin = currentUrl.origin === canvasOrigin;
+    if (!isCanvasOrigin) {
+      const localTestRedirectOk =
+        allowLocalTestHttp &&
+        currentUrl.protocol === 'http:' &&
+        isLocalHostname(currentUrl.hostname);
+      if (currentUrl.protocol !== 'https:' && !localTestRedirectOk) {
+        throw new CanvasSyncError(
+          'Refused insecure non-HTTPS attachment redirect.',
+          502
+        );
+      }
+      if (!localTestRedirectOk && isBlockedPrivateHost(currentUrl.hostname)) {
+        throw new CanvasSyncError(
+          'Refused attachment download targeting a private or local network host.',
+          502
+        );
+      }
+    }
+
+    // Critical S3/CDN token shield: NEVER send Authorization outside Canvas origin
+    const headers: Record<string, string> = isCanvasOrigin
+      ? { Authorization: `Bearer ${token}` }
+      : {};
+
+    let res: globalThis.Response;
+    try {
+      res = await fetchFn(currentUrl.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        headers,
+        signal: AbortSignal.timeout(30_000),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Network error';
+      throw new CanvasSyncError(`Failed to download attachment: ${msg}`, 502);
+    }
+
+    if (REDIRECT_STATUSES.has(res.status)) {
+      const location = res.headers.get('location');
+      if (!location) {
+        throw new CanvasSyncError(`Attachment redirect (${res.status}) missing Location.`, 502);
+      }
+      if (hop === 5) {
+        throw new CanvasSyncError('Too many redirects while downloading attachment.', 502);
+      }
+      try {
+        currentUrl = new URL(location, currentUrl.origin);
+      } catch {
+        throw new CanvasSyncError('Attachment returned an invalid redirect URL.', 502);
+      }
+      continue;
+    }
+
+    if (res.status === 401) {
+      throw new CanvasSyncError(
+        'Canvas rejected the access token (401 Unauthorized). Check or regenerate your token.',
+        401
+      );
+    }
+    if (!res.ok) {
+      throw new CanvasSyncError(
+        `Attachment download failed with HTTP ${res.status}.`,
+        502
+      );
+    }
+
+    const declaredLen = Number(res.headers.get('content-length'));
+    if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+      throw new CanvasSyncError(
+        `Attachment exceeds maximum allowed size (${Math.round(maxBytes / (1024 * 1024))} MB).`,
+        413
+      );
+    }
+
+    let buffer: Buffer;
+    if (res.body) {
+      const reader = res.body.getReader();
+      const chunks: Buffer[] = [];
+      let received = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          received += value.byteLength;
+          if (received > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new CanvasSyncError(
+              `Attachment exceeds maximum allowed size (${Math.round(maxBytes / (1024 * 1024))} MB).`,
+              413
+            );
+          }
+          chunks.push(Buffer.from(value));
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      buffer = Buffer.concat(chunks, received);
+    } else {
+      const arr = await res.arrayBuffer();
+      if (arr.byteLength > maxBytes) {
+        throw new CanvasSyncError(
+          `Attachment exceeds maximum allowed size (${Math.round(maxBytes / (1024 * 1024))} MB).`,
+          413
+        );
+      }
+      buffer = Buffer.from(arr);
+    }
+
+    const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+    const contentType = res.headers.get('content-type') || 'application/octet-stream';
+    return {
+      buffer,
+      sha256,
+      contentType,
+      sizeBytes: buffer.byteLength,
+    };
+  }
+
+  throw new CanvasSyncError('Too many redirects while downloading attachment.', 502);
 }
 
 function normalizeNameKey(raw: string): string {

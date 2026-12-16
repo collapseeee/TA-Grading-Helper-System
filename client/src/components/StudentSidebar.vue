@@ -27,16 +27,21 @@ const filterTabs = computed(() => {
     reviewed: props.students.filter((s) => s.status === 'REVIEWED').length,
     correct: props.students.filter((s) => s.status === 'CORRECT').length,
     triage: props.students.filter((s) => isTriageStatus(s.status)).length,
+    missing: props.students.filter((s) => s.status === 'MISSING').length,
     unchecked: props.students.filter((s) => !s.canvasSubmitted).length,
   };
-  return [
-    { id: 'all' as const, label: 'All', count: counts.all },
-    { id: 'pending' as const, label: 'Pending', count: counts.pending },
-    { id: 'reviewed' as const, label: 'Reviewed', count: counts.reviewed },
-    { id: 'correct' as const, label: 'Correct', count: counts.correct },
-    { id: 'triage' as const, label: 'Errors / Fixing', count: counts.triage },
-    { id: 'unchecked' as const, label: 'Unchecked', count: counts.unchecked },
+  const tabs: Array<{ id: SidebarFilter; label: string; count: number }> = [
+    { id: 'all', label: 'All', count: counts.all },
+    { id: 'pending', label: 'Pending', count: counts.pending },
+    { id: 'reviewed', label: 'Reviewed', count: counts.reviewed },
+    { id: 'correct', label: 'Correct', count: counts.correct },
+    { id: 'triage', label: 'Errors / Fixing', count: counts.triage },
+    { id: 'unchecked', label: 'Unchecked', count: counts.unchecked },
   ];
+  if (counts.missing > 0) {
+    tabs.splice(4, 0, { id: 'missing', label: 'Missing', count: counts.missing });
+  }
+  return tabs;
 });
 
 const filteredStudents = computed(() => {
@@ -46,6 +51,7 @@ const filteredStudents = computed(() => {
     if (props.activeFilter === 'reviewed' && student.status !== 'REVIEWED') return false;
     if (props.activeFilter === 'correct' && student.status !== 'CORRECT') return false;
     if (props.activeFilter === 'triage' && !isTriageStatus(student.status)) return false;
+    if (props.activeFilter === 'missing' && student.status !== 'MISSING') return false;
     if (props.activeFilter === 'unchecked' && student.canvasSubmitted) return false;
 
     if (!q) return true;

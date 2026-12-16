@@ -1,8 +1,33 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { FileArchive, FileSpreadsheet, FolderOpen, Loader2, Settings2, Upload, X } from 'lucide-vue-next';
-import { setupAssignment, updateAssignment } from '../api/client';
-import type { AppStatePayload, AssignmentConfig } from '../types';
+import {
+  CloudDownload,
+  Code2,
+  FileArchive,
+  FileSpreadsheet,
+  FolderOpen,
+  Loader2,
+  PenTool,
+  RefreshCw,
+  Settings2,
+  Upload,
+  X,
+} from 'lucide-vue-next';
+import {
+  fetchCanvasAssignmentMeta,
+  fetchCanvasAssignments,
+  fetchCanvasCourses,
+  setupAssignment,
+  setupCanvasAssignment,
+  updateAssignment,
+} from '../api/client';
+import type {
+  AppStatePayload,
+  AssignmentConfig,
+  AssignmentType,
+  CanvasAssignmentSummary,
+  CanvasCourseSummary,
+} from '../types';
 import { getTodayBeforeMidnightIso } from '../utils/deadline';
 import DeadlinePicker from './DeadlinePicker.vue';
 
@@ -19,6 +44,7 @@ const emit = defineEmits<{
 }>();
 
 const name = ref('');
+const assignmentType = ref<AssignmentType>('coding');
 const dueDate = ref('');
 const maxScore = ref(10);
 const expectedOutput = ref('');
@@ -30,10 +56,23 @@ const normalizeWhitespace = ref(true);
 const canvasAssignmentUrl = ref('');
 const rerunAllOnSave = ref(true);
 
-const submissionMode = ref<'zip' | 'folder'>('zip');
+const submissionMode = ref<'canvas' | 'zip' | 'folder'>('zip');
 const submissionZip = ref<File | null>(null);
 const submissionFolderFiles = ref<File[]>([]);
 const referenceCsv = ref<File | null>(null);
+
+// Canvas Direct Pull Picker state
+const canvasBaseUrl = ref('https://mango.cmu.ac.th');
+const canvasInlineToken = ref('');
+const saveInlineToken = ref(true);
+const canvasCourses = ref<CanvasCourseSummary[]>([]);
+const canvasAssignments = ref<CanvasAssignmentSummary[]>([]);
+const selectedCourseId = ref('');
+const selectedCanvasAssignmentId = ref('');
+const loadingCourses = ref(false);
+const loadingAssignments = ref(false);
+const loadingMeta = ref(false);
+const pickerNotice = ref('');
 
 const ALWAYS_IGNORED_FOLDER_SEGMENTS = new Set([
   '__macosx',
@@ -69,6 +108,7 @@ watch(
 
     if (mode === 'edit' && existing) {
       name.value = existing.name;
+      assignmentType.value = existing.assignmentType ?? 'coding';
       dueDate.value = existing.dueDate;
       maxScore.value = existing.maxScore;
       expectedOutput.value = existing.expectedOutput;
@@ -80,6 +120,8 @@ watch(
       rerunAllOnSave.value = true;
     } else {
       name.value = '';
+      assignmentType.value = 'coding';
+      submissionMode.value = props.hasSavedCanvasToken ? 'canvas' : 'zip';
       dueDate.value = getTodayBeforeMidnightIso();
       maxScore.value = 10;
       expectedOutput.value = '';
@@ -89,6 +131,15 @@ watch(
       timeoutMs.value = 5000;
       normalizeWhitespace.value = true;
       canvasAssignmentUrl.value = '';
+      canvasInlineToken.value = '';
+      saveInlineToken.value = true;
+      canvasAssignments.value = [];
+      selectedCourseId.value = '';
+      selectedCanvasAssignmentId.value = '';
+      pickerNotice.value = '';
+      if (props.hasSavedCanvasToken && canvasCourses.value.length === 0) {
+        void loadCanvasCoursesList();
+      }
     }
   },
   { immediate: true }
@@ -131,6 +182,78 @@ function onCsvSelected(event: Event) {
   }
 }
 
+async function loadCanvasCoursesList() {
+  loadingCourses.value = true;
+  pickerNotice.value = '';
+  try {
+    const res = await fetchCanvasCourses(canvasBaseUrl.value.trim() || undefined);
+    canvasCourses.value = res.courses;
+    if (res.baseUrl) canvasBaseUrl.value = res.baseUrl;
+  } catch (err) {
+    pickerNotice.value = (err as Error).message;
+  } finally {
+    loadingCourses.value = false;
+  }
+}
+
+async function onCourseSelected(event: Event) {
+  const courseId = (event.target as HTMLSelectElement).value;
+  selectedCourseId.value = courseId;
+  selectedCanvasAssignmentId.value = '';
+  canvasAssignments.value = [];
+  if (!courseId) return;
+
+  loadingAssignments.value = true;
+  pickerNotice.value = '';
+  try {
+    const res = await fetchCanvasAssignments(
+      courseId,
+      canvasBaseUrl.value.trim() || undefined
+    );
+    canvasAssignments.value = res.assignments;
+  } catch (err) {
+    pickerNotice.value = (err as Error).message;
+  } finally {
+    loadingAssignments.value = false;
+  }
+}
+
+function applyCanvasMetaToForm(meta: CanvasAssignmentSummary & { htmlUrl?: string; normalizedUrl?: string }) {
+  if (meta.name) name.value = meta.name;
+  if (meta.dueAt) {
+    const ts = Date.parse(meta.dueAt);
+    if (!Number.isNaN(ts)) dueDate.value = new Date(ts).toISOString();
+  }
+  if (meta.pointsPossible && meta.pointsPossible > 0) {
+    maxScore.value = meta.pointsPossible;
+  }
+  const url = meta.normalizedUrl || meta.htmlUrl;
+  if (url) canvasAssignmentUrl.value = url;
+}
+
+function onCanvasAssignmentSelected(event: Event) {
+  const id = (event.target as HTMLSelectElement).value;
+  selectedCanvasAssignmentId.value = id;
+  const chosen = canvasAssignments.value.find((a) => a.id === id);
+  if (chosen) {
+    applyCanvasMetaToForm(chosen);
+  }
+}
+
+async function handleAutoFillFromUrl() {
+  if (!canvasAssignmentUrl.value.trim()) return;
+  loadingMeta.value = true;
+  pickerNotice.value = '';
+  try {
+    const meta = await fetchCanvasAssignmentMeta(canvasAssignmentUrl.value.trim());
+    applyCanvasMetaToForm(meta);
+  } catch (err) {
+    pickerNotice.value = (err as Error).message;
+  } finally {
+    loadingMeta.value = false;
+  }
+}
+
 async function handleSubmit() {
   errorMessage.value = '';
   if (!name.value.trim()) {
@@ -143,6 +266,37 @@ async function handleSubmit() {
   submitting.value = true;
   try {
     if (props.mode === 'create') {
+      if (submissionMode.value === 'canvas') {
+        if (!canvasAssignmentUrl.value.trim()) {
+          errorMessage.value = 'Select a Canvas assignment or paste its Mango Canvas URL.';
+          submitting.value = false;
+          return;
+        }
+        if (!props.hasSavedCanvasToken && !canvasInlineToken.value.trim()) {
+          errorMessage.value = 'Enter your Mango Canvas personal access token to pull submissions.';
+          submitting.value = false;
+          return;
+        }
+        const result = await setupCanvasAssignment({
+          name: name.value.trim(),
+          assignmentType: assignmentType.value,
+          dueDate: isoDueDate,
+          maxScore: Number(maxScore.value),
+          expectedOutput: expectedOutput.value,
+          authoritativeCsvName: authoritativeCsvName.value.trim(),
+          cliArgs: cliArgs.value,
+          stdinInput: stdinInput.value,
+          timeoutMs: Number(timeoutMs.value),
+          normalizeWhitespace: normalizeWhitespace.value,
+          canvasAssignmentUrl: canvasAssignmentUrl.value.trim(),
+          apiToken: canvasInlineToken.value.trim() || undefined,
+          saveToken: saveInlineToken.value,
+          referenceCsv: assignmentType.value === 'coding' ? referenceCsv.value : null,
+        });
+        emit('completed', result);
+        return;
+      }
+
       if (submissionMode.value === 'zip' && !submissionZip.value) {
         errorMessage.value = 'Please select submission.zip from Mango Canvas.';
         submitting.value = false;
@@ -155,6 +309,7 @@ async function handleSubmit() {
       }
       const result = await setupAssignment({
         name: name.value.trim(),
+        assignmentType: assignmentType.value,
         dueDate: isoDueDate,
         maxScore: Number(maxScore.value),
         expectedOutput: expectedOutput.value,
@@ -167,7 +322,7 @@ async function handleSubmit() {
         submissionZip: submissionMode.value === 'zip' ? submissionZip.value : null,
         submissionFolderFiles:
           submissionMode.value === 'folder' ? submissionFolderFiles.value : undefined,
-        referenceCsv: referenceCsv.value,
+        referenceCsv: assignmentType.value === 'coding' ? referenceCsv.value : null,
       });
       emit('completed', result);
     } else if (props.assignment) {
@@ -238,6 +393,42 @@ async function handleSubmit() {
           {{ errorMessage }}
         </div>
 
+        <div v-if="mode === 'create'" class="grid grid-cols-2 gap-2.5">
+          <button
+            type="button"
+            class="flex items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-left transition-colors"
+            :class="
+              assignmentType === 'coding'
+                ? 'border-amber-500/60 bg-amber-500/15 text-amber-200'
+                : 'border-slate-700 bg-slate-950/70 text-slate-300 hover:bg-slate-800/60'
+            "
+            @click="assignmentType = 'coding'"
+          >
+            <Code2 class="h-4 w-4 shrink-0 text-amber-400" />
+            <div>
+              <div class="text-xs font-semibold">Coding (Java)</div>
+              <div class="text-[11px] text-slate-400">Compile, sandbox execute &amp; diff stdout</div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            class="flex items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-left transition-colors"
+            :class="
+              assignmentType === 'written'
+                ? 'border-amber-500/60 bg-amber-500/15 text-amber-200'
+                : 'border-slate-700 bg-slate-950/70 text-slate-300 hover:bg-slate-800/60'
+            "
+            @click="assignmentType = 'written'"
+          >
+            <PenTool class="h-4 w-4 shrink-0 text-amber-400" />
+            <div>
+              <div class="text-xs font-semibold">Handwriting / Written Exercise</div>
+              <div class="text-[11px] text-slate-400">PDFs, handwritten photos, text &amp; URLs</div>
+            </div>
+          </button>
+        </div>
+
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
           <div class="sm:col-span-2">
             <label class="mb-1 block text-xs font-medium text-slate-300">Assignment Name *</label>
@@ -263,13 +454,13 @@ async function handleSubmit() {
         </div>
 
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-12">
-          <div class="sm:col-span-6">
+          <div :class="assignmentType === 'coding' ? 'sm:col-span-6' : 'sm:col-span-12'">
             <label class="mb-1 block text-xs font-medium text-slate-300">
               Due Date (24h)
             </label>
             <DeadlinePicker v-model="dueDate" compact />
           </div>
-          <div class="sm:col-span-4">
+          <div v-if="assignmentType === 'coding'" class="sm:col-span-4">
             <label class="mb-1 block text-xs font-medium text-slate-300">
               Authoritative CSV Name
             </label>
@@ -280,7 +471,7 @@ async function handleSubmit() {
               class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
             />
           </div>
-          <div class="sm:col-span-2">
+          <div v-if="assignmentType === 'coding'" class="sm:col-span-2">
             <label class="mb-1 block text-xs font-medium text-slate-300">Timeout (ms)</label>
             <input
               v-model.number="timeoutMs"
@@ -292,176 +483,304 @@ async function handleSubmit() {
           </div>
         </div>
 
-        <div v-if="mode === 'create'" class="space-y-1">
-          <label class="block text-xs font-medium text-slate-300">
-            Mango Canvas Assignment URL (Optional)
-          </label>
-          <input
-            v-model="canvasAssignmentUrl"
-            type="url"
-            placeholder="https://mango.cmu.ac.th/courses/12345/assignments/67890"
-            class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
-          />
-          <p v-if="hasSavedCanvasToken" class="text-[11px] text-emerald-400">
-            Saved Canvas token detected — submission dates &amp; lateness will sync automatically on creation.
-          </p>
-          <p v-else class="text-[11px] text-slate-500">
-            Save your Canvas token once under Canvas Token / Sync Canvas to auto-sync submission timestamps on creation.
-          </p>
-        </div>
+        <div v-if="mode === 'create'" class="space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <label class="text-xs font-medium text-slate-300">
+              Submission Source *
+            </label>
+            <div class="inline-flex rounded-md border border-slate-700 bg-slate-950 p-0.5 text-[11px]">
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded px-2.5 py-1 font-medium transition-colors"
+                :class="
+                  submissionMode === 'canvas'
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'text-slate-400 hover:text-slate-200'
+                "
+                @click="
+                  submissionMode = 'canvas';
+                  if (hasSavedCanvasToken && canvasCourses.length === 0) void loadCanvasCoursesList();
+                "
+              >
+                <CloudDownload class="h-3 w-3" />
+                Pull from Mango Canvas
+              </button>
+              <button
+                type="button"
+                class="rounded px-2.5 py-1 font-medium transition-colors"
+                :class="
+                  submissionMode === 'zip'
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'text-slate-400 hover:text-slate-200'
+                "
+                @click="submissionMode = 'zip'"
+              >
+                .zip Archive
+              </button>
+              <button
+                type="button"
+                class="rounded px-2.5 py-1 font-medium transition-colors"
+                :class="
+                  submissionMode === 'folder'
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'text-slate-400 hover:text-slate-200'
+                "
+                @click="submissionMode = 'folder'"
+              >
+                Folder (Unzipped)
+              </button>
+            </div>
+          </div>
 
-        <div v-if="mode === 'create'" class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <div>
-            <div class="mb-1 flex items-center justify-between gap-2">
-              <label class="text-xs font-medium text-slate-300">
-                Canvas Submissions *
+          <!-- Canvas Direct Pull Panel -->
+          <div
+            v-if="submissionMode === 'canvas'"
+            class="space-y-3 rounded-xl border border-amber-500/30 bg-slate-950/80 p-3.5"
+          >
+            <div v-if="hasSavedCanvasToken" class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <div>
+                <div class="mb-1 flex items-center justify-between">
+                  <label class="text-[11px] font-medium text-slate-300">Course</label>
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 text-[10px] text-amber-300 hover:text-amber-200"
+                    :disabled="loadingCourses"
+                    @click="loadCanvasCoursesList"
+                  >
+                    <RefreshCw class="h-2.5 w-2.5" :class="{ 'animate-spin': loadingCourses }" />
+                    Reload
+                  </button>
+                </div>
+                <select
+                  :value="selectedCourseId"
+                  class="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-amber-500 focus:outline-none"
+                  @change="onCourseSelected"
+                >
+                  <option value="">
+                    {{ loadingCourses ? 'Loading courses...' : 'Select course (optional)...' }}
+                  </option>
+                  <option v-for="c in canvasCourses" :key="c.id" :value="c.id">
+                    {{ c.courseCode ? `${c.courseCode} — ${c.name}` : c.name }}
+                  </option>
+                </select>
+              </div>
+
+              <div>
+                <label class="mb-1 block text-[11px] font-medium text-slate-300">
+                  Assignment (auto-fills Name, Due, Max)
+                </label>
+                <select
+                  :value="selectedCanvasAssignmentId"
+                  class="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-amber-500 focus:outline-none disabled:opacity-50"
+                  :disabled="!selectedCourseId || loadingAssignments"
+                  @change="onCanvasAssignmentSelected"
+                >
+                  <option value="">
+                    {{ loadingAssignments ? 'Loading assignments...' : 'Select assignment...' }}
+                  </option>
+                  <option v-for="a in canvasAssignments" :key="a.id" :value="a.id">
+                    {{ a.name }}
+                  </option>
+                </select>
+              </div>
+            </div>
+
+            <div class="space-y-1">
+              <label class="block text-[11px] font-medium text-slate-300">
+                Mango Canvas Assignment URL *
               </label>
-              <div class="inline-flex rounded-md border border-slate-700 bg-slate-950 p-0.5 text-[11px]">
+              <div class="flex gap-2">
+                <input
+                  v-model="canvasAssignmentUrl"
+                  type="url"
+                  placeholder="https://mango.cmu.ac.th/courses/12345/assignments/67890"
+                  class="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
+                />
                 <button
+                  v-if="hasSavedCanvasToken"
                   type="button"
-                  class="rounded px-2 py-0.5 font-medium transition-colors"
-                  :class="
-                    submissionMode === 'zip'
-                      ? 'bg-amber-500 text-slate-950'
-                      : 'text-slate-400 hover:text-slate-200'
-                  "
-                  @click="submissionMode = 'zip'"
+                  class="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+                  :disabled="loadingMeta || !canvasAssignmentUrl.trim()"
+                  @click="handleAutoFillFromUrl"
                 >
-                  .zip Archive
-                </button>
-                <button
-                  type="button"
-                  class="rounded px-2 py-0.5 font-medium transition-colors"
-                  :class="
-                    submissionMode === 'folder'
-                      ? 'bg-amber-500 text-slate-950'
-                      : 'text-slate-400 hover:text-slate-200'
-                  "
-                  @click="submissionMode = 'folder'"
-                >
-                  Folder (Unzipped)
+                  <Loader2 v-if="loadingMeta" class="h-3 w-3 animate-spin" />
+                  Auto-fill
                 </button>
               </div>
             </div>
 
-            <label
-              v-if="submissionMode === 'zip'"
-              class="flex cursor-pointer items-center gap-2.5 rounded-lg border border-dashed border-slate-600 bg-slate-950/80 px-3 py-2.5 text-sm hover:border-amber-500/70"
-            >
-              <FileArchive class="h-4 w-4 shrink-0 text-amber-400" />
-              <span class="truncate text-slate-300">
-                {{ submissionZip ? submissionZip.name : 'Choose submission .zip archive...' }}
-              </span>
+            <div v-if="!hasSavedCanvasToken" class="space-y-1.5">
+              <label class="block text-[11px] font-medium text-slate-300">
+                Personal Access Token *
+              </label>
               <input
-                type="file"
-                accept=".zip"
-                class="hidden"
-                @change="onZipSelected"
+                v-model="canvasInlineToken"
+                type="password"
+                autocomplete="off"
+                placeholder="Paste your Mango Canvas token (read-only GET pull)..."
+                class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
               />
-            </label>
+              <label class="inline-flex cursor-pointer items-center gap-2 text-[11px] text-slate-400">
+                <input
+                  v-model="saveInlineToken"
+                  type="checkbox"
+                  class="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 accent-amber-500"
+                />
+                Save token locally (gitignored) to reuse across all assignments
+              </label>
+            </div>
 
-            <label
-              v-else
-              class="flex cursor-pointer items-center gap-2.5 rounded-lg border border-dashed border-slate-600 bg-slate-950/80 px-3 py-2.5 text-sm hover:border-amber-500/70"
-            >
-              <FolderOpen class="h-4 w-4 shrink-0 text-amber-400" />
-              <span class="truncate text-slate-300">
-                {{ folderSummaryLabel }}
-              </span>
-              <input
-                type="file"
-                webkitdirectory
-                directory
-                multiple
-                class="hidden"
-                @change="onFolderSelected"
-              />
-            </label>
+            <p v-if="pickerNotice" class="text-[11px] text-amber-300">
+              {{ pickerNotice }}
+            </p>
+            <p class="text-[11px] text-emerald-300/80">
+              Downloads directly per student from Canvas (0% mismatch, includes MISSING status &amp; exact 24h timestamps).
+            </p>
           </div>
 
-          <div>
-            <label class="mb-1 block text-xs font-medium text-slate-300">
-              Authoritative Reference <code class="text-emerald-300">.csv</code> (Optional)
-            </label>
-            <label
-              class="flex cursor-pointer items-center gap-2.5 rounded-lg border border-dashed border-slate-600 bg-slate-950/80 px-3 py-2.5 text-sm hover:border-emerald-500/70"
-            >
-              <FileSpreadsheet class="h-4 w-4 shrink-0 text-emerald-400" />
-              <span class="truncate text-slate-300">
-                {{ referenceCsv ? referenceCsv.name : 'Choose reference .csv (if needed)...' }}
-              </span>
-              <input
-                type="file"
-                accept=".csv,text/csv"
-                class="hidden"
-                @change="onCsvSelected"
-              />
-            </label>
-          </div>
-        </div>
+          <!-- Archive / Folder + Optional Reference CSV -->
+          <div class="grid grid-cols-1 gap-4" :class="assignmentType === 'coding' ? 'sm:grid-cols-2' : 'sm:grid-cols-1'">
+            <div v-if="submissionMode !== 'canvas'">
+              <label
+                v-if="submissionMode === 'zip'"
+                class="flex cursor-pointer items-center gap-2.5 rounded-lg border border-dashed border-slate-600 bg-slate-950/80 px-3 py-2.5 text-sm hover:border-amber-500/70"
+              >
+                <FileArchive class="h-4 w-4 shrink-0 text-amber-400" />
+                <span class="truncate text-slate-300">
+                  {{ submissionZip ? submissionZip.name : 'Choose submission .zip archive...' }}
+                </span>
+                <input
+                  type="file"
+                  accept=".zip"
+                  class="hidden"
+                  @change="onZipSelected"
+                />
+              </label>
 
-        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <div>
-            <label class="mb-1 block text-xs font-medium text-slate-300">
-              CLI Arguments (space-separated or JSON array)
+              <label
+                v-else
+                class="flex cursor-pointer items-center gap-2.5 rounded-lg border border-dashed border-slate-600 bg-slate-950/80 px-3 py-2.5 text-sm hover:border-amber-500/70"
+              >
+                <FolderOpen class="h-4 w-4 shrink-0 text-amber-400" />
+                <span class="truncate text-slate-300">
+                  {{ folderSummaryLabel }}
+                </span>
+                <input
+                  type="file"
+                  webkitdirectory
+                  directory
+                  multiple
+                  class="hidden"
+                  @change="onFolderSelected"
+                />
+              </label>
+            </div>
+
+            <div v-if="assignmentType === 'coding'">
+              <label class="mb-1 block text-xs font-medium text-slate-300">
+                Authoritative Reference <code class="text-emerald-300">.csv</code> (Optional)
+              </label>
+              <label
+                class="flex cursor-pointer items-center gap-2.5 rounded-lg border border-dashed border-slate-600 bg-slate-950/80 px-3 py-2.5 text-sm hover:border-emerald-500/70"
+              >
+                <FileSpreadsheet class="h-4 w-4 shrink-0 text-emerald-400" />
+                <span class="truncate text-slate-300">
+                  {{ referenceCsv ? referenceCsv.name : 'Choose reference .csv (if needed)...' }}
+                </span>
+                <input
+                  type="file"
+                  accept=".csv,text/csv"
+                  class="hidden"
+                  @change="onCsvSelected"
+                />
+              </label>
+            </div>
+          </div>
+
+          <!-- Optional Canvas URL for timestamp auto-sync when uploading ZIP/Folder -->
+          <div v-if="submissionMode !== 'canvas'" class="space-y-1">
+            <label class="block text-xs font-medium text-slate-300">
+              Mango Canvas Assignment URL (Optional for exact timestamps)
             </label>
             <input
-              v-model="cliArgs"
-              type="text"
-              placeholder='e.g. data.csv or ["data.csv", "10"]'
+              v-model="canvasAssignmentUrl"
+              type="url"
+              placeholder="https://mango.cmu.ac.th/courses/12345/assignments/67890"
               class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
             />
-          </div>
-
-          <div class="flex flex-col justify-end gap-2 pb-1">
-            <label class="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
-              <input
-                v-model="normalizeWhitespace"
-                type="checkbox"
-                class="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-amber-500"
-              />
-              Normalize trailing spaces &amp; trailing blank lines when comparing output
-            </label>
-
-            <label
-              v-if="mode === 'edit'"
-              class="flex cursor-pointer items-center gap-2 text-xs text-amber-300"
-            >
-              <input
-                v-model="rerunAllOnSave"
-                type="checkbox"
-                class="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-amber-500"
-              />
-              Re-compile &amp; re-evaluate all runnable students after saving
-            </label>
+            <p v-if="hasSavedCanvasToken" class="text-[11px] text-emerald-400">
+              Saved Canvas token detected — submission dates &amp; lateness will sync automatically on creation.
+            </p>
+            <p v-else class="text-[11px] text-slate-500">
+              Save your Canvas token once under Canvas Token / Sync Canvas to auto-sync submission timestamps on creation.
+            </p>
           </div>
         </div>
 
-        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <div>
-            <label class="mb-1 block text-xs font-medium text-slate-300">
-              Simulated <code class="text-sky-300">stdin</code> Input (for Scanner)
-            </label>
-            <textarea
-              v-model="stdinInput"
-              rows="5"
-              placeholder="1&#10;2&#10;exit"
-              class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
-            />
+        <template v-if="assignmentType === 'coding'">
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-300">
+                CLI Arguments (space-separated or JSON array)
+              </label>
+              <input
+                v-model="cliArgs"
+                type="text"
+                placeholder='e.g. data.csv or ["data.csv", "10"]'
+                class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
+              />
+            </div>
+
+            <div class="flex flex-col justify-end gap-2 pb-1">
+              <label class="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+                <input
+                  v-model="normalizeWhitespace"
+                  type="checkbox"
+                  class="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-amber-500"
+                />
+                Normalize trailing spaces &amp; trailing blank lines when comparing output
+              </label>
+
+              <label
+                v-if="mode === 'edit'"
+                class="flex cursor-pointer items-center gap-2 text-xs text-amber-300"
+              >
+                <input
+                  v-model="rerunAllOnSave"
+                  type="checkbox"
+                  class="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-amber-500"
+                />
+                Re-compile &amp; re-evaluate all runnable students after saving
+              </label>
+            </div>
           </div>
 
-          <div>
-            <label class="mb-1 block text-xs font-medium text-slate-300">
-              Expected <code class="text-emerald-300">stdout</code> Output
-            </label>
-            <textarea
-              v-model="expectedOutput"
-              rows="5"
-              placeholder="Paste exact expected console output..."
-              class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
-            />
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-300">
+                Simulated <code class="text-sky-300">stdin</code> Input (for Scanner)
+              </label>
+              <textarea
+                v-model="stdinInput"
+                rows="5"
+                placeholder="1&#10;2&#10;exit"
+                class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-300">
+                Expected <code class="text-emerald-300">stdout</code> Output
+              </label>
+              <textarea
+                v-model="expectedOutput"
+                rows="5"
+                placeholder="Paste exact expected console output..."
+                class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
+              />
+            </div>
           </div>
-        </div>
+        </template>
       </form>
 
       <div class="flex items-center justify-end gap-2.5 border-t border-slate-800 bg-slate-950/60 px-5 py-3.5">

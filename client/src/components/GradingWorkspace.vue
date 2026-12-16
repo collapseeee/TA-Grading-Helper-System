@@ -47,6 +47,7 @@ import { getStatusMeta } from '../utils/status';
 import { formatDateTime24, getTodayBeforeMidnightIso } from '../utils/deadline';
 import DeadlinePicker from './DeadlinePicker.vue';
 import StudentSidebar from './StudentSidebar.vue';
+import WrittenViewer from './WrittenViewer.vue';
 
 const props = defineProps<{
   assignment: AssignmentConfig;
@@ -76,6 +77,10 @@ const currentStudent = computed(
     props.students.find((s) => s.studentId === props.selectedStudentId) ??
     props.students[0] ??
     null
+);
+
+const isWrittenAssignment = computed(
+  () => props.assignment.assignmentType === 'written'
 );
 
 // Rerun overrides
@@ -110,7 +115,7 @@ const gradeFeedback = ref('');
 const copiedField = ref<'score' | 'comment' | null>(null);
 const dockFixingDeadline = ref('');
 
-const PRESET_CHIPS = [
+const CODING_CHIPS = [
   'Output matches expected format',
   'Logic/calculation mismatch',
   'Unhandled edge case',
@@ -118,6 +123,19 @@ const PRESET_CHIPS = [
   'Compile error - resubmission required',
   'Late submission',
 ];
+
+const WRITTEN_CHIPS = [
+  'Correct solution and clear explanation',
+  'Partially correct — missing steps',
+  'Incorrect final answer',
+  'Illegible / blurry handwriting',
+  'No submission',
+  'Late submission',
+];
+
+const presetChips = computed(() =>
+  isWrittenAssignment.value ? WRITTEN_CHIPS : CODING_CHIPS
+);
 
 const artifactTabs = computed<ArtifactTab[]>(() => {
   const s = currentStudent.value;
@@ -267,13 +285,17 @@ watch(
       editingSource.value = false;
       sourceCache.value = {};
 
-      if (student.javaFiles.length > 0) {
+      if (!isWrittenAssignment.value && student.javaFiles.length > 0) {
         const first = student.javaFiles[0];
         activeArtifactTab.value = `java:${first}`;
         await loadJavaFile(student.studentId, first);
       } else {
         activeArtifactTab.value = 'screenshots';
       }
+      return;
+    }
+
+    if (isWrittenAssignment.value) {
       return;
     }
 
@@ -642,15 +664,29 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
                 Sync Canvas for submit time
               </button>
               <span
-                v-if="currentStudent.execution"
+                v-if="!isWrittenAssignment && currentStudent.execution"
                 class="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300"
               >
                 {{ currentStudent.execution.durationMs }}ms · exit
                 {{ currentStudent.execution.exitCode ?? '—' }}
               </span>
+              <span
+                v-if="currentStudent.attempt && currentStudent.attempt > 1"
+                class="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300"
+                title="Multiple submission attempts on Mango Canvas"
+              >
+                Attempt #{{ currentStudent.attempt }}
+              </span>
+              <span
+                v-if="currentStudent.canvasGroupName"
+                class="rounded bg-indigo-500/15 px-2 py-0.5 text-[11px] text-indigo-300"
+                title="Mango Canvas Group Submission"
+              >
+                Group: {{ currentStudent.canvasGroupName }}
+              </span>
             </div>
 
-            <div class="flex flex-wrap items-center gap-2">
+            <div v-if="!isWrittenAssignment" class="flex flex-wrap items-center gap-2">
               <select
                 v-if="currentStudent.detectedMainClasses.length > 0"
                 v-model="selectedMainClass"
@@ -703,7 +739,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
 
           <!-- Per-Student Rerun Overrides -->
           <div
-            v-if="showOverrides"
+            v-if="!isWrittenAssignment && showOverrides"
             class="mt-2.5 grid grid-cols-1 gap-2.5 rounded-lg border border-slate-800 bg-slate-950 p-2.5 sm:grid-cols-2"
           >
             <div>
@@ -742,9 +778,18 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
           </div>
         </div>
 
-        <!-- Collapsible stderr / timeout warning -->
-        <div
-          v-if="hasDiagnosticWarning"
+        <!-- Written / Handwriting Viewer -->
+        <WrittenViewer
+          v-if="isWrittenAssignment"
+          :assignment-id="assignment.id"
+          :student="currentStudent"
+        />
+
+        <!-- Coding Diff + Code Inspection -->
+        <template v-else>
+          <!-- Collapsible stderr / timeout warning -->
+          <div
+            v-if="hasDiagnosticWarning"
           class="border-b border-rose-500/30 bg-rose-950/35 px-4 py-2"
         >
           <button
@@ -992,6 +1037,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
             </div>
           </div>
         </div>
+        </template>
       </section>
 
       <!-- Right Pane: Evaluation & Mango Canvas Sync Dock -->
@@ -1013,11 +1059,12 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
               <option value="CORRECT">CORRECT</option>
               <option value="PENDING">PENDING</option>
               <option value="REVIEWED">REVIEWED</option>
+              <option value="MISSING">MISSING</option>
               <option value="FIXING">FIXING</option>
               <option value="ZERO_LATE">ZERO_LATE</option>
-              <option value="COMPILE_ERROR">COMPILE_ERROR</option>
-              <option value="NO_MAIN">NO_MAIN</option>
-              <option value="COMPILED">COMPILED</option>
+              <option v-if="!isWrittenAssignment" value="COMPILE_ERROR">COMPILE_ERROR</option>
+              <option v-if="!isWrittenAssignment" value="NO_MAIN">NO_MAIN</option>
+              <option v-if="!isWrittenAssignment" value="COMPILED">COMPILED</option>
             </select>
             <p
               v-if="currentStudent.status === 'FIXING' && currentStudent.resubmissionDeadline"
@@ -1182,7 +1229,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
             />
             <div class="mt-2 flex flex-wrap gap-1.5">
               <button
-                v-for="chip in PRESET_CHIPS"
+                v-for="chip in presetChips"
                 :key="chip"
                 type="button"
                 class="rounded-md border border-slate-700/80 bg-slate-950 px-2 py-1 text-[11px] text-slate-300 transition-colors hover:border-amber-500/50 hover:text-amber-200"

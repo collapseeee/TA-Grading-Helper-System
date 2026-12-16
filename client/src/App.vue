@@ -6,7 +6,6 @@ import {
   CheckCircle2,
   CloudDownload,
   FolderPlus,
-  GraduationCap,
   KeyRound,
   Loader2,
   Play,
@@ -71,6 +70,7 @@ const counts = computed(() => {
     (s) => s.status === 'COMPILE_ERROR' || s.status === 'NO_MAIN'
   ).length;
   const fixing = list.filter((s) => s.status === 'FIXING').length;
+  const missing = list.filter((s) => s.status === 'MISSING').length;
   const correct = list.filter((s) => s.status === 'CORRECT').length;
   const pending = list.filter((s) => s.status === 'PENDING').length;
   const reviewed = list.filter((s) => s.status === 'REVIEWED').length;
@@ -79,12 +79,17 @@ const counts = computed(() => {
     total: list.length,
     compileError,
     fixing,
+    missing,
     correct,
     pending,
     reviewed,
     checked,
   };
 });
+
+const isWrittenAssignment = computed(
+  () => state.value.assignment?.assignmentType === 'written'
+);
 
 function applyAppState(payload: AppStatePayload, autoSelectTriage = false) {
   state.value = payload;
@@ -277,9 +282,11 @@ onMounted(loadInitialState);
             class="flex items-center gap-2 text-left transition-opacity hover:opacity-85"
             @click="goToLanding"
           >
-            <div class="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-500/20 text-amber-400">
-              <GraduationCap class="h-5 w-5" />
-            </div>
+            <img
+              src="/icons.png"
+              alt="TA-GHS"
+              class="h-8 w-8 rounded-lg object-contain"
+            />
             <div>
               <span class="text-sm font-bold tracking-tight text-slate-100">TA-GHS</span>
               <span class="ml-1.5 hidden text-[11px] text-slate-400 sm:inline">
@@ -364,6 +371,7 @@ onMounted(loadInitialState);
             </button>
 
             <button
+              v-if="!isWrittenAssignment"
               type="button"
               class="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-50"
               :disabled="rerunningAll"
@@ -393,7 +401,14 @@ onMounted(loadInitialState);
           <span class="rounded-md bg-slate-800 px-2 py-1 text-slate-200">
             Total: {{ counts.total }}
           </span>
+          <span
+            v-if="isWrittenAssignment"
+            class="rounded-md border border-indigo-500/30 bg-indigo-500/15 px-2 py-1 text-indigo-300"
+          >
+            Written / Handwriting
+          </span>
           <button
+            v-if="!isWrittenAssignment"
             type="button"
             class="rounded-md border border-rose-500/30 bg-rose-500/15 px-2 py-1 text-rose-300 hover:bg-rose-500/25"
             @click="openTriage()"
@@ -401,13 +416,23 @@ onMounted(loadInitialState);
             Compile Error: {{ counts.compileError }}
           </button>
           <button
+            v-if="!isWrittenAssignment"
             type="button"
             class="rounded-md border border-sky-500/30 bg-sky-500/15 px-2 py-1 text-sky-300 hover:bg-sky-500/25"
             @click="openTriage()"
           >
             Fixing: {{ counts.fixing }}
           </button>
-          <span class="rounded-md border border-emerald-500/30 bg-emerald-500/15 px-2 py-1 text-emerald-300">
+          <span
+            v-if="counts.missing > 0"
+            class="rounded-md border border-zinc-600/60 bg-zinc-800/70 px-2 py-1 text-zinc-300"
+          >
+            Missing: {{ counts.missing }}
+          </span>
+          <span
+            v-if="!isWrittenAssignment"
+            class="rounded-md border border-emerald-500/30 bg-emerald-500/15 px-2 py-1 text-emerald-300"
+          >
             Correct (Auto): {{ counts.correct }}
           </span>
           <span class="rounded-md border border-amber-500/30 bg-amber-500/15 px-2 py-1 text-amber-300">
@@ -426,7 +451,12 @@ onMounted(loadInitialState);
 
     <!-- Stage Banner for Compile Errors / Fixing -->
     <div
-      v-if="viewMode !== 'landing' && state.assignment && (counts.compileError > 0 || counts.fixing > 0)"
+      v-if="
+        viewMode !== 'landing' &&
+        state.assignment &&
+        !isWrittenAssignment &&
+        (counts.compileError > 0 || counts.fixing > 0)
+      "
       class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs"
     >
       <div class="flex items-center gap-2 text-amber-200">

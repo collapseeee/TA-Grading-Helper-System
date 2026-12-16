@@ -40,6 +40,7 @@ const emit = defineEmits<{
 }>();
 
 const assignmentUrl = ref('');
+const canvasBaseUrlInput = ref('');
 const apiTokenInput = ref('');
 const saveTokenForAll = ref(true);
 const editingToken = ref(false);
@@ -55,6 +56,7 @@ watch(
   ([isOpen]) => {
     if (!isOpen) return;
     assignmentUrl.value = props.assignment?.canvasAssignmentUrl ?? '';
+    canvasBaseUrlInput.value = props.tokenStatus.canvasBaseUrl ?? 'https://mango.cmu.ac.th';
     apiTokenInput.value = '';
     saveTokenForAll.value = true;
     editingToken.value = !props.tokenStatus.hasSavedToken;
@@ -130,7 +132,10 @@ async function handleSaveGlobalToken() {
   errorMessage.value = '';
   statusMessage.value = '';
   try {
-    const nextStatus = await saveCanvasToken(apiTokenInput.value.trim());
+    const nextStatus = await saveCanvasToken(
+      apiTokenInput.value.trim(),
+      canvasBaseUrlInput.value.trim() || undefined
+    );
     apiTokenInput.value = '';
     editingToken.value = false;
     emit('token-updated', nextStatus);
@@ -246,6 +251,19 @@ async function handleSync() {
               Only read-only <code class="font-mono text-emerald-300">GET</code> requests are sent over HTTPS directly to Mango Canvas. Saving stores your token locally inside gitignored <code class="font-mono text-emerald-300">workspace/canvas-credentials.json</code> (never inside assignment files, git, or browser storage), and you can remove it anytime.
             </p>
           </div>
+        </div>
+
+        <!-- Canvas Base URL (Global Mode) -->
+        <div v-if="isGlobalMode" class="space-y-1.5">
+          <label class="block text-xs font-medium text-slate-300">
+            Mango Canvas Base URL (for Course &amp; Assignment Picker)
+          </label>
+          <input
+            v-model="canvasBaseUrlInput"
+            type="url"
+            placeholder="https://mango.cmu.ac.th"
+            class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
+          />
         </div>
 
         <!-- Assignment URL (Assignment Mode Only) -->

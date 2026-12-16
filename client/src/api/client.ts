@@ -1,5 +1,8 @@
 import type {
   AppStatePayload,
+  AssignmentType,
+  CanvasAssignmentSummary,
+  CanvasCourseSummary,
   CanvasSyncSummary,
   CanvasTokenStatus,
   LatePenaltyTier,
@@ -42,6 +45,7 @@ export function deleteAssignment(assignmentId: string): Promise<AppStatePayload>
 
 export interface SetupPayload {
   name: string;
+  assignmentType?: AssignmentType;
   dueDate: string;
   maxScore: number;
   expectedOutput: string;
@@ -56,9 +60,29 @@ export interface SetupPayload {
   referenceCsv?: File | null;
 }
 
+export interface SetupCanvasPayload {
+  name: string;
+  assignmentType: AssignmentType;
+  dueDate: string;
+  maxScore: number;
+  expectedOutput: string;
+  authoritativeCsvName: string;
+  cliArgs: string;
+  stdinInput: string;
+  timeoutMs: number;
+  normalizeWhitespace: boolean;
+  canvasAssignmentUrl: string;
+  apiToken?: string;
+  saveToken?: boolean;
+  referenceCsv?: File | null;
+}
+
 export function setupAssignment(payload: SetupPayload): Promise<AppStatePayload> {
   const form = new FormData();
   form.append('name', payload.name);
+  if (payload.assignmentType) {
+    form.append('assignmentType', payload.assignmentType);
+  }
   form.append('dueDate', payload.dueDate);
   form.append('maxScore', String(payload.maxScore));
   form.append('expectedOutput', payload.expectedOutput);
@@ -131,17 +155,77 @@ export function fetchCanvasTokenStatus(): Promise<CanvasTokenStatus> {
   return requestJson<CanvasTokenStatus>('/api/canvas/credentials');
 }
 
-export function saveCanvasToken(apiToken: string): Promise<CanvasTokenStatus> {
+export function saveCanvasToken(
+  apiToken: string,
+  canvasBaseUrl?: string
+): Promise<CanvasTokenStatus> {
+  const body: { apiToken: string; canvasBaseUrl?: string } = { apiToken };
+  if (canvasBaseUrl && canvasBaseUrl.trim()) {
+    body.canvasBaseUrl = canvasBaseUrl.trim();
+  }
   return requestJson<CanvasTokenStatus>('/api/canvas/credentials', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ apiToken }),
+    body: JSON.stringify(body),
   });
 }
 
 export function deleteCanvasToken(): Promise<CanvasTokenStatus> {
   return requestJson<CanvasTokenStatus>('/api/canvas/credentials', {
     method: 'DELETE',
+  });
+}
+
+export function fetchCanvasCourses(
+  baseUrl?: string
+): Promise<{ courses: CanvasCourseSummary[]; baseUrl: string }> {
+  const qs = baseUrl && baseUrl.trim() ? `?baseUrl=${encodeURIComponent(baseUrl.trim())}` : '';
+  return requestJson<{ courses: CanvasCourseSummary[]; baseUrl: string }>(
+    `/api/canvas/courses${qs}`
+  );
+}
+
+export function fetchCanvasAssignments(
+  courseId: string,
+  baseUrl?: string
+): Promise<{ assignments: CanvasAssignmentSummary[] }> {
+  const qs = baseUrl && baseUrl.trim() ? `?baseUrl=${encodeURIComponent(baseUrl.trim())}` : '';
+  return requestJson<{ assignments: CanvasAssignmentSummary[] }>(
+    `/api/canvas/courses/${encodeURIComponent(courseId)}/assignments${qs}`
+  );
+}
+
+export function fetchCanvasAssignmentMeta(
+  url: string
+): Promise<CanvasAssignmentSummary & { normalizedUrl: string }> {
+  return requestJson<CanvasAssignmentSummary & { normalizedUrl: string }>(
+    `/api/canvas/assignment-meta?url=${encodeURIComponent(url.trim())}`
+  );
+}
+
+export function setupCanvasAssignment(payload: SetupCanvasPayload): Promise<AppStatePayload> {
+  const form = new FormData();
+  form.append('name', payload.name);
+  form.append('assignmentType', payload.assignmentType);
+  form.append('dueDate', payload.dueDate);
+  form.append('maxScore', String(payload.maxScore));
+  form.append('expectedOutput', payload.expectedOutput);
+  form.append('authoritativeCsvName', payload.authoritativeCsvName);
+  form.append('cliArgs', payload.cliArgs);
+  form.append('stdinInput', payload.stdinInput);
+  form.append('timeoutMs', String(payload.timeoutMs));
+  form.append('normalizeWhitespace', String(payload.normalizeWhitespace));
+  form.append('canvasAssignmentUrl', payload.canvasAssignmentUrl);
+  if (payload.apiToken && payload.apiToken.trim()) {
+    form.append('apiToken', payload.apiToken.trim());
+    form.append('saveToken', String(payload.saveToken !== false));
+  }
+  if (payload.referenceCsv) {
+    form.append('referenceCsv', payload.referenceCsv);
+  }
+  return requestJson<AppStatePayload>('/api/setup/canvas', {
+    method: 'POST',
+    body: form,
   });
 }
 

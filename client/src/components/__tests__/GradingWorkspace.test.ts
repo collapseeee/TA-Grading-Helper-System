@@ -469,4 +469,88 @@ describe('GradingWorkspace per-student display and save isolation', () => {
     expect(wrapper.find('[data-testid="student-submitted-at"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="sync-canvas-time-btn"]').exists()).toBe(true);
   });
+
+  it('renders WrittenViewer with PDF, rotatable handwriting images, Canvas text entry, and MISSING state for written assignments', async () => {
+    const writtenAssignment: AssignmentConfig = {
+      ...ASSIGNMENT,
+      id: 'written-1',
+      name: 'Handwriting Exercise 1',
+      assignmentType: 'written',
+      expectedOutput: '',
+    };
+
+    const studentFiles = makeStudent({
+      studentId: '692115020',
+      studentName: 'Handwriter',
+      status: 'PENDING',
+      javaFiles: [],
+      imageFiles: ['page1.jpg'],
+      pdfFiles: ['solutions.pdf'],
+      submittedAt: '2026-12-09T10:00:00.000Z',
+      submittedAtSource: 'canvas_api',
+      execution: null,
+    });
+
+    const studentText = makeStudent({
+      studentId: '692115021',
+      studentName: 'TextSubmitter',
+      status: 'PENDING',
+      javaFiles: [],
+      imageFiles: [],
+      pdfFiles: [],
+      submittedText: 'Written explanation line 1',
+      execution: null,
+    });
+
+    const studentMissing = makeStudent({
+      studentId: '692115022',
+      studentName: 'NoSubmit',
+      status: 'MISSING',
+      javaFiles: [],
+      imageFiles: [],
+      pdfFiles: [],
+      execution: null,
+    });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: writtenAssignment,
+        students: [studentFiles, studentText, studentMissing],
+        selectedStudentId: '692115020',
+      },
+    });
+    await flushPromises();
+
+    // WrittenViewer renders and Java Re-run / Expected Outcome diff are hidden
+    expect(wrapper.find('[data-testid="written-viewer"]').exists()).toBe(true);
+    expect(wrapper.text()).not.toContain('Expected Outcome');
+    expect(wrapper.text()).not.toContain('Re-run');
+
+    // PDF iframe shown by default
+    expect(wrapper.get('[data-testid="written-pdf-frame"]').attributes('src')).toBe(
+      '/files/written-1/students/692115020/solutions.pdf'
+    );
+
+    // Switch to handwriting image tab & test rotation button
+    const imgTab = wrapper.findAll('button').find((b) => b.text().includes('page1.jpg'));
+    await imgTab!.trigger('click');
+    await flushPromises();
+
+    await wrapper.get('[data-testid="rotate-right-btn"]').trigger('click');
+    expect(wrapper.get('[data-testid="written-image"]').attributes('style')).toContain(
+      'rotate(90deg)'
+    );
+
+    // Text submission renders safely
+    await wrapper.setProps({ selectedStudentId: '692115021' });
+    await flushPromises();
+    expect(wrapper.get('[data-testid="written-canvas-text"]').text()).toContain(
+      'Written explanation line 1'
+    );
+
+    // MISSING submission shows empty/missing notice
+    await wrapper.setProps({ selectedStudentId: '692115022' });
+    await flushPromises();
+    expect(wrapper.find('[data-testid="written-missing-state"]').exists()).toBe(true);
+  });
 });
