@@ -33,16 +33,15 @@ const submissionZip = ref<File | null>(null);
 const submissionFolderFiles = ref<File[]>([]);
 const referenceCsv = ref<File | null>(null);
 
-const IGNORED_FOLDER_SEGMENTS = new Set([
+const ALWAYS_IGNORED_FOLDER_SEGMENTS = new Set([
   '__macosx',
   '.idea',
   '.vscode',
   '.git',
   'node_modules',
-  'bin',
-  'target',
-  'build',
 ]);
+
+const BUILD_OUTPUT_SEGMENTS = new Set(['bin', 'target', 'build']);
 
 const folderSummaryLabel = computed(() => {
   if (submissionFolderFiles.value.length === 0) {
@@ -100,12 +99,17 @@ function onZipSelected(event: Event) {
 function isIgnoredClientFile(file: File): boolean {
   const rel = (file.webkitRelativePath || file.name).replace(/\\/g, '/');
   const segments = rel.split('/').filter(Boolean);
-  for (const seg of segments) {
-    if (IGNORED_FOLDER_SEGMENTS.has(seg.toLowerCase())) return true;
-  }
   const lowerName = file.name.toLowerCase();
+  if (lowerName.startsWith('._')) return true;
   if (lowerName === '.ds_store' || lowerName === 'thumbs.db') return true;
   if (lowerName.endsWith('.class') || lowerName.endsWith('.jar')) return true;
+
+  const isJava = lowerName.endsWith('.java');
+  for (const seg of segments) {
+    const lowerSeg = seg.toLowerCase();
+    if (ALWAYS_IGNORED_FOLDER_SEGMENTS.has(lowerSeg)) return true;
+    if (!isJava && BUILD_OUTPUT_SEGMENTS.has(lowerSeg)) return true;
+  }
   return false;
 }
 
