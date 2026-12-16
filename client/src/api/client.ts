@@ -1,5 +1,7 @@
 import type {
   AppStatePayload,
+  CanvasSyncSummary,
+  CanvasTokenStatus,
   LatePenaltyTier,
   StudentSubmission,
   SubmissionStatus,
@@ -48,6 +50,7 @@ export interface SetupPayload {
   stdinInput: string;
   timeoutMs: number;
   normalizeWhitespace: boolean;
+  canvasAssignmentUrl?: string;
   submissionZip?: File | null;
   submissionFolderFiles?: File[];
   referenceCsv?: File | null;
@@ -64,6 +67,9 @@ export function setupAssignment(payload: SetupPayload): Promise<AppStatePayload>
   form.append('stdinInput', payload.stdinInput);
   form.append('timeoutMs', String(payload.timeoutMs));
   form.append('normalizeWhitespace', String(payload.normalizeWhitespace));
+  if (payload.canvasAssignmentUrl && payload.canvasAssignmentUrl.trim()) {
+    form.append('canvasAssignmentUrl', payload.canvasAssignmentUrl.trim());
+  }
   if (payload.submissionZip) {
     form.append('submissionZip', payload.submissionZip);
   } else if (payload.submissionFolderFiles && payload.submissionFolderFiles.length > 0) {
@@ -118,6 +124,49 @@ export function rerunAllStudents(assignmentId: string): Promise<AppStatePayload>
   return requestJson<AppStatePayload>(
     `/api/assignments/${encodeURIComponent(assignmentId)}/rerun-all`,
     { method: 'POST' }
+  );
+}
+
+export function fetchCanvasTokenStatus(): Promise<CanvasTokenStatus> {
+  return requestJson<CanvasTokenStatus>('/api/canvas/credentials');
+}
+
+export function saveCanvasToken(apiToken: string): Promise<CanvasTokenStatus> {
+  return requestJson<CanvasTokenStatus>('/api/canvas/credentials', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ apiToken }),
+  });
+}
+
+export function deleteCanvasToken(): Promise<CanvasTokenStatus> {
+  return requestJson<CanvasTokenStatus>('/api/canvas/credentials', {
+    method: 'DELETE',
+  });
+}
+
+export function syncCanvasSubmissions(
+  assignmentId: string,
+  canvasAssignmentUrl: string,
+  apiToken?: string,
+  saveToken = true
+): Promise<{ state: AppStatePayload; sync: CanvasSyncSummary }> {
+  const payload: {
+    canvasAssignmentUrl: string;
+    apiToken?: string;
+    saveToken?: boolean;
+  } = { canvasAssignmentUrl };
+  if (apiToken && apiToken.trim()) {
+    payload.apiToken = apiToken.trim();
+    payload.saveToken = saveToken;
+  }
+  return requestJson<{ state: AppStatePayload; sync: CanvasSyncSummary }>(
+    `/api/assignments/${encodeURIComponent(assignmentId)}/sync-canvas`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }
   );
 }
 

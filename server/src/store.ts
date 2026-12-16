@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import type {
   AssignmentConfig,
   AssignmentSummary,
+  CanvasTokenStatus,
   GradesDatabase,
   StudentSubmission,
   WorkspaceIndex,
@@ -26,6 +27,76 @@ export function getAssignmentsRoot(): string {
 
 export function getWorkspaceIndexPath(): string {
   return path.join(getWorkspaceRoot(), 'index.json');
+}
+
+export function getCanvasCredentialsPath(): string {
+  return path.join(getWorkspaceRoot(), 'canvas-credentials.json');
+}
+
+interface StoredCanvasCredentials {
+  apiToken: string;
+  updatedAt: string;
+}
+
+function maskToken(token: string): string {
+  if (token.length <= 6) return '••••';
+  return `••••${token.slice(-4)}`;
+}
+
+export async function readCanvasCredentials(): Promise<StoredCanvasCredentials | null> {
+  const raw = await readJsonFile<StoredCanvasCredentials>(getCanvasCredentialsPath());
+  if (!raw || typeof raw.apiToken !== 'string' || !raw.apiToken.trim()) {
+    return null;
+  }
+  return {
+    apiToken: raw.apiToken.trim(),
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+  };
+}
+
+export async function getCanvasTokenStatus(): Promise<CanvasTokenStatus> {
+  const creds = await readCanvasCredentials();
+  if (!creds) {
+    return { hasSavedToken: false, tokenHint: null, updatedAt: null };
+  }
+  return {
+    hasSavedToken: true,
+    tokenHint: maskToken(creds.apiToken),
+    updatedAt: creds.updatedAt || null,
+  };
+}
+
+export async function writeCanvasCredentials(apiToken: string): Promise<CanvasTokenStatus> {
+  const trimmed = apiToken.trim();
+  if (!trimmed) {
+    throw new Error('Canvas personal access token cannot be empty.');
+  }
+  const filePath = getCanvasCredentialsPath();
+  const payload: StoredCanvasCredentials = {
+    apiToken: trimmed,
+    updatedAt: new Date().toISOString(),
+  };
+  await withFileLock(filePath, async () => {
+    await writeJsonAtomic(filePath, payload);
+    try {
+      await fs.chmod(filePath, 0o600);
+    } catch {
+      // Ignore chmod restrictions on Windows / unsupported filesystems
+    }
+  });
+  return {
+    hasSavedToken: true,
+    tokenHint: maskToken(trimmed),
+    updatedAt: payload.updatedAt,
+  };
+}
+
+export async function deleteCanvasCredentials(): Promise<CanvasTokenStatus> {
+  const filePath = getCanvasCredentialsPath();
+  await withFileLock(filePath, async () => {
+    await fs.rm(filePath, { force: true });
+  });
+  return { hasSavedToken: false, tokenHint: null, updatedAt: null };
 }
 
 const writeLocks = new Map<string, Promise<void>>();

@@ -2,6 +2,7 @@
 import { computed } from 'vue';
 import { CheckCircle2, Clock, Search } from 'lucide-vue-next';
 import type { SidebarFilter, StudentSubmission } from '../types';
+import { formatDateTime24 } from '../utils/deadline';
 import { getLateBadgeLabel } from '../utils/late';
 import { getStatusMeta, isTriageStatus } from '../utils/status';
 
@@ -134,6 +135,17 @@ const filteredStudents = computed(() => {
           </div>
           <p class="truncate text-xs text-slate-400">
             {{ student.studentName }}
+          </p>
+          <p
+            v-if="
+              formatDateTime24(student.submittedAt) &&
+              (student.submittedAtSource === 'canvas_api' || student.submittedAtSource === 'resubmit')
+            "
+            data-testid="sidebar-submitted-at"
+            class="mt-0.5 font-mono text-[10px] text-slate-500"
+            :title="`Submitted: ${formatDateTime24(student.submittedAt)}`"
+          >
+            {{ formatDateTime24(student.submittedAt) }}
           </p>
           <div class="mt-1.5 flex items-center gap-1.5">
             <span

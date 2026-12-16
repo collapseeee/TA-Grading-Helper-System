@@ -1,6 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AssignmentConfig, StudentSubmission } from '../../types';
+import { formatDateTime24 } from '../../utils/deadline';
 import GradingWorkspace from '../GradingWorkspace.vue';
 
 const mockApi = vi.hoisted(() => ({
@@ -389,5 +390,83 @@ describe('GradingWorkspace per-student display and save isolation', () => {
       canvasSubmitted: false,
       latePenaltyTier: 'WEEK_1',
     });
+  });
+
+  it('displays verified Canvas/resubmit 24h date-time and hides unverified file_mtime timestamps behind Sync Canvas CTA', async () => {
+    const onTimeIso = '2026-12-08T14:05:00.000Z';
+    const lateIso = '2026-12-11T16:45:00.000Z';
+    const fileMtimeIso = '2026-12-16T09:20:52.000Z';
+    const expectedOnTime = formatDateTime24(onTimeIso);
+    const expectedLate = formatDateTime24(lateIso);
+
+    expect(expectedOnTime).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+    expect(expectedLate).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+
+    const onTimeStudent = makeStudent({
+      studentId: '692115010',
+      studentName: 'OnTime',
+      submittedAt: onTimeIso,
+      submittedAtSource: 'canvas_api',
+    });
+    const lateStudent = makeStudent({
+      studentId: '692115011',
+      studentName: 'LateOne',
+      isCanvasLate: true,
+      latePenaltyTier: 'WEEK_1',
+      submittedAt: lateIso,
+      submittedAtSource: 'canvas_api',
+    });
+    const unverifiedFileTimeStudent = makeStudent({
+      studentId: '692115012',
+      studentName: 'ArchiveOnlyTime',
+      submittedAt: fileMtimeIso,
+      submittedAtSource: 'file_mtime',
+    });
+    const missingTimeStudent = makeStudent({
+      studentId: '692115013',
+      studentName: 'NoTime',
+      submittedAt: null,
+    });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: ASSIGNMENT,
+        students: [onTimeStudent, lateStudent, unverifiedFileTimeStudent, missingTimeStudent],
+        selectedStudentId: '692115010',
+      },
+    });
+    await flushPromises();
+
+    // Sidebar only renders verified canvas_api / resubmit timestamps (never misleading file_mtime)
+    const sidebarTimestamps = wrapper.findAll('[data-testid="sidebar-submitted-at"]').map((n) => n.text().trim());
+    expect(sidebarTimestamps).toEqual([expectedOnTime, expectedLate]);
+
+    // Toolbar displays verified submitted date and time for on-time student
+    expect(wrapper.get('[data-testid="student-submitted-at"]').text()).toContain(`Submitted ${expectedOnTime}`);
+    expect(wrapper.find('[data-testid="sync-canvas-time-btn"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="late-submitted-at"]').exists()).toBe(false);
+
+    // Switch to late student -> toolbar + Late Judgement both display 24h date and time
+    await wrapper.setProps({ selectedStudentId: '692115011' });
+    await flushPromises();
+
+    expect(wrapper.get('[data-testid="student-submitted-at"]').text()).toContain(`Submitted ${expectedLate}`);
+    expect(wrapper.get('[data-testid="late-submitted-at"]').text().trim()).toBe(expectedLate);
+
+    // Switch to student with only archive file_mtime -> hides unverified timestamp & shows Sync Canvas CTA
+    await wrapper.setProps({ selectedStudentId: '692115012' });
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="student-submitted-at"]').exists()).toBe(false);
+    const syncBtn = wrapper.get('[data-testid="sync-canvas-time-btn"]');
+    await syncBtn.trigger('click');
+    expect(wrapper.emitted('open-canvas-sync')).toBeTruthy();
+
+    // Switch to student without submittedAt -> badge omitted cleanly, Sync Canvas CTA shown
+    await wrapper.setProps({ selectedStudentId: '692115013' });
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="student-submitted-at"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="sync-canvas-time-btn"]').exists()).toBe(true);
   });
 });

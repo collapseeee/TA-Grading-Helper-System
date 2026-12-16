@@ -1,5 +1,7 @@
 export type LatePenaltyTier = 'NONE' | 'WEEK_1' | 'OVER_WEEK_1';
 
+export type SubmittedAtSource = 'canvas_api' | 'file_mtime' | 'resubmit';
+
 export type SubmissionStatus =
   | 'UNCOMPILED'
   | 'COMPILE_ERROR'
@@ -23,6 +25,8 @@ export interface AssignmentConfig {
   stdinInput: string;
   timeoutMs: number;
   normalizeWhitespace: boolean;
+  canvasAssignmentUrl?: string;
+  canvasSyncedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -41,10 +45,13 @@ export interface ExecutionResult {
 export interface StudentSubmission {
   studentId: string;
   studentName: string;
+  canvasUserId?: string;
   isCanvasLate: boolean;
   latePenaltyTier?: LatePenaltyTier;
   latePenaltyManual?: boolean;
   submittedAt?: string | null;
+  submittedAtSource?: SubmittedAtSource;
+  secondsLate?: number | null;
   status: SubmissionStatus;
   javaFiles: string[];
   csvFiles: string[];
@@ -72,12 +79,28 @@ export interface AssignmentSummary {
   checkedCount: number;
 }
 
+export interface CanvasTokenStatus {
+  hasSavedToken: boolean;
+  tokenHint: string | null;
+  updatedAt: string | null;
+}
+
+export interface CanvasSyncSummary {
+  totalRemoteSubmissions: number;
+  matchedCount: number;
+  updatedCount: number;
+  unmatchedStudentIds: string[];
+  syncedAt: string;
+}
+
 export interface AppStatePayload {
   assignments: AssignmentSummary[];
   activeAssignmentId: string | null;
   assignment: AssignmentConfig | null;
   students: StudentSubmission[];
   unparsedFiles?: string[];
+  canvasTokenStatus?: CanvasTokenStatus;
+  canvasSyncWarning?: string;
 }
 
 export type SidebarFilter =

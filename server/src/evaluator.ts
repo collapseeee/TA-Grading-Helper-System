@@ -1,6 +1,7 @@
 import type { AssignmentConfig, LatePenaltyTier, StudentSubmission } from './types.js';
 
 export const ONE_WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+export const ONE_WEEK_SECONDS = 7 * 24 * 60 * 60;
 const LATE_NOTE_REGEX = /\[Late submission:[^\]]*\]/g;
 
 export function normalizeOutput(text: string, trimWs: boolean): string {
@@ -18,7 +19,7 @@ export function normalizeOutput(text: string, trimWs: boolean): string {
 export function resolveLatePenaltyTier(
   student: Pick<
     StudentSubmission,
-    'isCanvasLate' | 'submittedAt' | 'latePenaltyTier' | 'latePenaltyManual'
+    'isCanvasLate' | 'submittedAt' | 'secondsLate' | 'latePenaltyTier' | 'latePenaltyManual'
   >,
   dueDate: string
 ): LatePenaltyTier {
@@ -27,6 +28,14 @@ export function resolveLatePenaltyTier(
   }
   if (!student.isCanvasLate) {
     return 'NONE';
+  }
+
+  if (
+    typeof student.secondsLate === 'number' &&
+    Number.isFinite(student.secondsLate) &&
+    student.secondsLate > 0
+  ) {
+    return student.secondsLate > ONE_WEEK_SECONDS ? 'OVER_WEEK_1' : 'WEEK_1';
   }
 
   const dueMs = Date.parse(dueDate);
