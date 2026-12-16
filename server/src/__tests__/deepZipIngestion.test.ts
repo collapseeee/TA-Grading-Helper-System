@@ -6,6 +6,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { crc32 } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { app } from '../index.js';
 import type { AppStatePayload } from '../types.js';
@@ -15,6 +16,38 @@ const execFileAsync = promisify(execFile);
 let tmpWorkspaceDir = '';
 let server: Server;
 let baseUrl = '';
+
+function buildRar4StoredArchive(relFilePath: string, content: string): Buffer {
+  const marker = Buffer.from([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00]);
+
+  const arcHdr = Buffer.alloc(13);
+  arcHdr[2] = 0x73;
+  arcHdr.writeUInt16LE(13, 5);
+  arcHdr.writeUInt16LE(crc32(arcHdr.subarray(2)) & 0xffff, 0);
+
+  const nameBytes = Buffer.from(relFilePath, 'utf-8');
+  const dataBytes = Buffer.from(content, 'utf-8');
+  const fileHdr = Buffer.alloc(32 + nameBytes.length);
+  fileHdr[2] = 0x74;
+  fileHdr.writeUInt16LE(0x8000, 3); // ADD_SIZE present
+  fileHdr.writeUInt16LE(fileHdr.length, 5);
+  fileHdr.writeUInt32LE(dataBytes.length, 7);
+  fileHdr.writeUInt32LE(dataBytes.length, 11);
+  fileHdr[15] = 0x02;
+  fileHdr.writeUInt32LE(crc32(dataBytes) >>> 0, 16);
+  fileHdr.writeUInt32LE(0x5a000000, 20);
+  fileHdr[24] = 29;
+  fileHdr[25] = 0x30; // Store method
+  fileHdr.writeUInt16LE(nameBytes.length, 26);
+  fileHdr.writeUInt32LE(0x20, 28);
+  nameBytes.copy(fileHdr, 32);
+  fileHdr.writeUInt16LE(crc32(fileHdr.subarray(2)) & 0xffff, 0);
+
+  const endHdr = Buffer.from([0x00, 0x00, 0x7b, 0x00, 0x40, 0x07, 0x00]);
+  endHdr.writeUInt16LE(crc32(endHdr.subarray(2)) & 0xffff, 0);
+
+  return Buffer.concat([marker, arcHdr, fileHdr, dataBytes, endHdr]);
+}
 
 describe('Deep directory levels inside student .zip submissions', () => {
   beforeAll(async () => {
@@ -265,5 +298,45 @@ public class Main {
     } finally {
       await fs.rm(scratch, { recursive: true, force: true });
     }
+  }, 30_000);
+
+  it('extracts .rar submissions (including nested folders and .rar misnamed as .zip) via node-unrar-js', async () => {
+    const rarBuf = buildRar4StoredArchive(
+      'TestFolder/sub/Main.java',
+      `public class Main {
+  public static void main(String[] args) {
+    System.out.println("RAR_OK");
+  }
+}
+`
+    );
+
+    const outer = new AdmZip();
+    outer.addFile('submissions/692115039Test_113_213_Test.rar', rarBuf);
+    outer.addFile('submissions/692115014MisnamedRar_114_214_RarAsZip.zip', rarBuf);
+
+    const form = new FormData();
+    form.append('name', 'RAR Extraction Lab');
+    form.append('dueDate', new Date().toISOString());
+    form.append('maxScore', '10');
+    form.append('expectedOutput', 'RAR_OK');
+    form.append('cliArgs', '');
+    form.append('stdinInput', '');
+    form.append('timeoutMs', '5000');
+    form.append('normalizeWhitespace', 'true');
+    form.append('submissionZip', new Blob([outer.toBuffer()]), 'submissions.zip');
+
+    const res = await fetch(`${baseUrl}/api/setup`, { method: 'POST', body: form });
+    expect(res.status).toBe(200);
+    const state = (await res.json()) as AppStatePayload;
+    const byId = Object.fromEntries(state.students.map((s) => [s.studentId, s]));
+
+    expect(byId['692115039'].javaFiles).toEqual(['Main.java']);
+    expect(byId['692115039'].status).toBe('CORRECT');
+    expect(byId['692115039'].score).toBe(10);
+
+    expect(byId['692115014'].javaFiles).toEqual(['Main.java']);
+    expect(byId['692115014'].status).toBe('CORRECT');
+    expect(byId['692115014'].score).toBe(10);
   }, 30_000);
 });

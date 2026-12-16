@@ -1,10 +1,24 @@
 import AdmZip from 'adm-zip';
+import { createExtractorFromData } from 'node-unrar-js';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { getStudentRawDir } from './store.js';
 import type { StudentSubmission } from './types.js';
+
+const require = createRequire(import.meta.url);
+let cachedUnrarWasm: ArrayBuffer | null = null;
+
+async function getUnrarWasmBinary(): Promise<ArrayBuffer> {
+  if (!cachedUnrarWasm) {
+    const wasmPath = require.resolve('node-unrar-js/dist/js/unrar.wasm');
+    const buf = await fs.readFile(wasmPath);
+    cachedUnrarWasm = new Uint8Array(buf).buffer;
+  }
+  return cachedUnrarWasm;
+}
 
 // Case 1: 9-digit student ID with NO student name, e.g. 692115042_109858_6785138_Tutorial1.zip
 const CANVAS_NO_NAME_REGEX =
@@ -334,6 +348,51 @@ async function extractWithBsdtar(
   }
 }
 
+async function extractWithUnrar(
+  archiveBuffer: Buffer,
+  destDir: string,
+  subPrefix: string,
+  depth: number
+): Promise<boolean> {
+  try {
+    const wasmBinary = await getUnrarWasmBinary();
+    const data = new Uint8Array(archiveBuffer).buffer;
+    const extractor = await createExtractorFromData({ wasmBinary, data });
+    const extracted = extractor.extract();
+
+    let extractedCount = 0;
+    for (const file of extracted.files) {
+      if (file.fileHeader.flags.directory || !file.extraction) continue;
+      const entryName = file.fileHeader.name.replace(/\\/g, '/');
+      const combinedRel = subPrefix ? `${subPrefix}/${entryName}` : entryName;
+      if (isIgnoredPath(combinedRel)) continue;
+
+      const safeRel = sanitizeSafeRelativePath(combinedRel);
+      if (!safeRel) continue;
+
+      const fileBuf = Buffer.from(file.extraction);
+      if (isArchiveFilename(safeRel) || detectArchiveMagic(fileBuf) !== null) {
+        const parentDir = path.posix.dirname(safeRel);
+        const nextPrefix = parentDir === '.' ? '' : parentDir;
+        const nestedOk = await extractArchiveBufferRecursively(
+          fileBuf,
+          destDir,
+          safeRel,
+          nextPrefix,
+          depth + 1
+        );
+        if (nestedOk) extractedCount++;
+      } else {
+        await writeSafeFile(destDir, safeRel, fileBuf);
+        extractedCount++;
+      }
+    }
+    return extractedCount > 0;
+  } catch {
+    return false;
+  }
+}
+
 async function extractArchiveBufferRecursively(
   archiveBuffer: Buffer,
   destDir: string,
@@ -345,8 +404,16 @@ async function extractArchiveBufferRecursively(
 
   const magic = detectArchiveMagic(archiveBuffer);
   const lowerHint = fileNameHint.toLowerCase();
+
+  // RAR4 / RAR5 archives (including misnamed .rar files): use official unrar WASM first
+  if (magic === 'rar' || (lowerHint.endsWith('.rar') && magic !== 'zip' && magic !== '7z')) {
+    const ok = await extractWithUnrar(archiveBuffer, destDir, subPrefix, depth);
+    if (ok) return true;
+    return extractWithBsdtar(archiveBuffer, fileNameHint, destDir, subPrefix, depth);
+  }
+
   const tryAdmZipFirst =
-    (lowerHint.endsWith('.zip') && magic !== 'rar' && magic !== '7z') || magic === 'zip';
+    (lowerHint.endsWith('.zip') && magic !== '7z') || magic === 'zip';
 
   if (tryAdmZipFirst) {
     let hadError = false;
@@ -398,8 +465,14 @@ async function extractArchiveBufferRecursively(
     }
   }
 
-  // Fallback for .rar, .7z, .tar.gz, misnamed archives, or ZIP methods unsupported by AdmZip
-  return extractWithBsdtar(archiveBuffer, fileNameHint, destDir, subPrefix, depth);
+  // Fallback for .7z, .tar.gz, misnamed archives, or ZIP methods unsupported by AdmZip
+  const tarOk = await extractWithBsdtar(archiveBuffer, fileNameHint, destDir, subPrefix, depth);
+  if (tarOk) return true;
+
+  if (magic === null) {
+    return extractWithUnrar(archiveBuffer, destDir, subPrefix, depth);
+  }
+  return false;
 }
 
 async function collectFilesRecursive(dir: string, prefix = ''): Promise<string[]> {
