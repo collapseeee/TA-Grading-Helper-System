@@ -60,6 +60,7 @@ const emit = defineEmits<{
   (e: 'student-updated', student: StudentSubmission): void;
   (e: 'open-triage', studentId: string): void;
   (e: 'open-canvas-sync'): void;
+  (e: 'open-settings'): void;
 }>();
 
 function isVerifiedSubmittedAt(student: StudentSubmission): boolean {
@@ -781,8 +782,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
         <!-- Written / Handwriting Viewer -->
         <WrittenViewer
           v-if="isWrittenAssignment"
-          :assignment-id="assignment.id"
+          :assignment="assignment"
           :student="currentStudent"
+          @open-settings="emit('open-settings')"
         />
 
         <!-- Coding Diff + Code Inspection -->

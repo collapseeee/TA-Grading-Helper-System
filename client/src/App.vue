@@ -329,7 +329,7 @@ onMounted(loadInitialState);
               @change="handleSwitchAssignment"
             >
               <option v-for="item in state.assignments" :key="item.id" :value="item.id">
-                {{ item.name }} ({{ item.checkedCount }}/{{ item.studentCount }})
+                {{ item.courseName ? `${item.courseName} · ${item.name}` : item.name }} ({{ item.checkedCount }}/{{ item.studentCount }})
               </option>
             </select>
           </div>
@@ -555,6 +555,7 @@ onMounted(loadInitialState);
         @student-updated="handleStudentUpdated"
         @open-triage="openTriage"
         @open-canvas-sync="canvasSyncModalOpen = true"
+        @open-settings="openEditModal"
       />
     </template>
 
@@ -573,6 +574,7 @@ onMounted(loadInitialState);
       :mode="setupModalMode"
       :assignment="state.assignment"
       :has-saved-canvas-token="canvasTokenStatus.hasSavedToken"
+      :saved-canvas-base-url="canvasTokenStatus.canvasBaseUrl"
       @close="setupModalOpen = false"
       @completed="handleSetupCompleted"
     />

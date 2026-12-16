@@ -19,6 +19,7 @@ export type SubmissionStatus =
 export interface AssignmentConfig {
   id: string;
   name: string;
+  courseName?: string;
   assignmentType?: AssignmentType; // Default: 'coding'
   dueDate: string;                  // ISO date string
   maxScore: number;                 // e.g., 10
@@ -29,6 +30,8 @@ export interface AssignmentConfig {
   stdinInput: string;               // Simulated Scanner(System.in) input, e.g., "1\n2\nexit\n"
   timeoutMs: number;                // Default: 5000
   normalizeWhitespace: boolean;     // Default: true (trim trailing line spaces & trailing blank lines)
+  answerKeyText?: string;           // Optional TA solution / rubric text for written mode
+  answerKeyFiles?: string[];        // Uploaded solution PDFs / images inside answer-key/
   canvasAssignmentUrl?: string;
   canvasCourseId?: string;
   canvasAssignmentId?: string;
@@ -87,6 +90,7 @@ export type GradesDatabase = Record<string, StudentSubmission>;
 export interface AssignmentSummary {
   id: string;
   name: string;
+  courseName?: string;
   dueDate: string;
   maxScore: number;
   createdAt: string;

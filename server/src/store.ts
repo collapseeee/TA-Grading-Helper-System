@@ -59,15 +59,39 @@ export async function readCanvasCredentials(): Promise<StoredCanvasCredentials |
   };
 }
 
+async function inferCanvasBaseUrlFromAssignments(): Promise<string | null> {
+  const index = await readWorkspaceIndex();
+  for (const id of index.assignmentIds) {
+    const config = await readAssignment(id);
+    if (!config?.canvasAssignmentUrl) continue;
+    try {
+      const parsed = new URL(config.canvasAssignmentUrl);
+      if (parsed.origin && parsed.origin !== 'null') {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore malformed URLs
+    }
+  }
+  return null;
+}
+
 export async function getCanvasTokenStatus(): Promise<CanvasTokenStatus> {
   const creds = await readCanvasCredentials();
+  const inferredBaseUrl =
+    creds?.canvasBaseUrl ?? (await inferCanvasBaseUrlFromAssignments());
   if (!creds) {
-    return { hasSavedToken: false, tokenHint: null, canvasBaseUrl: null, updatedAt: null };
+    return {
+      hasSavedToken: false,
+      tokenHint: null,
+      canvasBaseUrl: inferredBaseUrl ?? null,
+      updatedAt: null,
+    };
   }
   return {
     hasSavedToken: true,
     tokenHint: maskToken(creds.apiToken),
-    canvasBaseUrl: creds.canvasBaseUrl ?? null,
+    canvasBaseUrl: inferredBaseUrl ?? null,
     updatedAt: creds.updatedAt || null,
   };
 }
@@ -81,7 +105,6 @@ export async function writeCanvasCredentials(
     throw new Error('Canvas personal access token cannot be empty.');
   }
   const filePath = getCanvasCredentialsPath();
-  let savedStatus!: CanvasTokenStatus;
 
   await withFileLock(filePath, async () => {
     const existing = await readJsonFile<StoredCanvasCredentials>(filePath);
@@ -101,15 +124,9 @@ export async function writeCanvasCredentials(
     } catch {
       // Ignore chmod restrictions on Windows / unsupported filesystems
     }
-    savedStatus = {
-      hasSavedToken: true,
-      tokenHint: maskToken(trimmed),
-      canvasBaseUrl: resolvedBaseUrl ?? null,
-      updatedAt: payload.updatedAt,
-    };
   });
 
-  return savedStatus;
+  return getCanvasTokenStatus();
 }
 
 export async function updateCanvasBaseUrl(canvasBaseUrl: string): Promise<void> {
@@ -175,6 +192,10 @@ export async function ensureWorkspaceRoot(): Promise<void> {
 
 export function getAssignmentDir(assignmentId: string): string {
   return path.join(getAssignmentsRoot(), assignmentId);
+}
+
+export function getAnswerKeyDir(assignmentId: string): string {
+  return path.join(getAssignmentDir(assignmentId), 'answer-key');
 }
 
 export function getAssignmentJsonPath(assignmentId: string): string {
@@ -362,6 +383,7 @@ export async function listAssignmentSummaries(): Promise<AssignmentSummary[]> {
     summaries.push({
       id: config.id,
       name: config.name,
+      ...(config.courseName ? { courseName: config.courseName } : {}),
       dueDate: config.dueDate,
       maxScore: config.maxScore,
       createdAt: config.createdAt,

@@ -123,16 +123,34 @@ describe('Direct Canvas API Pull, S3 Token Shield & Written Exercise Mode', () =
                 id: 501,
                 name: 'Object Oriented Programming',
                 course_code: '953102',
-                enrollments: [{ type: 'ta' }],
+                enrollments: [{ type: 'ta', role: 'TaEnrollment' }],
                 term: { name: '2/2569' },
+              },
+              {
+                id: 503,
+                name: 'TA Role Course',
+                course_code: '953201',
+                enrollments: [{ role: 'TaEnrollment' }],
               },
               {
                 id: 502,
                 name: 'Enrolled As Student Only',
                 course_code: '001101',
-                enrollments: [{ type: 'student' }],
+                enrollments: [{ type: 'student', role: 'StudentEnrollment' }],
               },
             ])
+          );
+          return;
+        }
+
+        if (url.pathname === '/api/v1/courses/501') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id: 501,
+              name: 'Object Oriented Programming',
+              course_code: '953102',
+            })
           );
           return;
         }
@@ -364,11 +382,11 @@ describe('Direct Canvas API Pull, S3 Token Shield & Written Exercise Mode', () =
     });
     expect(saveRes.status).toBe(200);
 
-    // 2. Fetch courses (filters to TA/teacher role) & assignments & assignment-meta
+    // 2. Fetch courses (filters to TA/teacher role including TaEnrollment) & assignments & assignment-meta
     const coursesRes = await fetch(`${appBaseUrl}/api/canvas/courses`);
     expect(coursesRes.status).toBe(200);
     const { courses } = (await coursesRes.json()) as { courses: CanvasCourseSummary[] };
-    expect(courses.map((c) => c.id)).toEqual(['501']);
+    expect(courses.map((c) => c.id)).toEqual(['501', '503']);
 
     const assignListRes = await fetch(`${appBaseUrl}/api/canvas/courses/501/assignments`);
     expect(assignListRes.status).toBe(200);
@@ -472,6 +490,34 @@ describe('Direct Canvas API Pull, S3 Token Shield & Written Exercise Mode', () =
     expect(setupRes.status).toBe(200);
     const state = (await setupRes.json()) as AppStatePayload;
     expect(s3SawAuthHeader).toBe(false);
+    expect(state.assignment?.courseName).toBe('953102 — Object Oriented Programming');
+    expect(
+      state.assignments.find((a) => a.id === state.assignment?.id)?.courseName
+    ).toBe('953102 — Object Oriented Programming');
+
+    // Assignment meta endpoint also includes formatted courseName
+    const metaRes = await fetch(
+      `${appBaseUrl}/api/canvas/assignment-meta?url=${encodeURIComponent(`${mockCanvasOrigin}/courses/501/assignments/801`)}`
+    );
+    expect(metaRes.status).toBe(200);
+    const metaBody = (await metaRes.json()) as { courseName?: string };
+    expect(metaBody.courseName).toBe('953102 — Object Oriented Programming');
+
+    // PATCH /api/assignments/:id allows editing courseName on both assignment and summary list
+    const patchCourseRes = await fetch(
+      `${appBaseUrl}/api/assignments/${state.assignment!.id}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ courseName: '953102 — OOP Section 1' }),
+      }
+    );
+    expect(patchCourseRes.status).toBe(200);
+    const patchedState = (await patchCourseRes.json()) as AppStatePayload;
+    expect(patchedState.assignment?.courseName).toBe('953102 — OOP Section 1');
+    expect(
+      patchedState.assignments.find((a) => a.id === state.assignment?.id)?.courseName
+    ).toBe('953102 — OOP Section 1');
 
     const byId = Object.fromEntries(state.students.map((s) => [s.studentId, s]));
     expect(byId['692115010'].status).toBe('CORRECT');
@@ -479,5 +525,124 @@ describe('Direct Canvas API Pull, S3 Token Shield & Written Exercise Mode', () =
     expect(byId['692115010'].execution?.stdout.trim()).toBe('DIRECT_OK');
     expect(byId['692115011'].status).toBe('MISSING');
     expect(byId['692115011'].score).toBeNull();
+  }, 30_000);
+
+  it('infers canvasBaseUrl from existing assignments when saved credentials lack canvasBaseUrl', async () => {
+    // Save token WITHOUT canvasBaseUrl (simulating credentials created before host field existed)
+    const putNoHost = await fetch(`${appBaseUrl}/api/canvas/credentials`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ apiToken: VALID_TOKEN }),
+    });
+    expect(putNoHost.status).toBe(200);
+    // Re-write credentials cleanly without canvasBaseUrl via DELETE + PUT
+    await fetch(`${appBaseUrl}/api/canvas/credentials`, { method: 'DELETE' });
+    const resetRes = await fetch(`${appBaseUrl}/api/canvas/credentials`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ apiToken: VALID_TOKEN }),
+    });
+    const resetStatus = (await resetRes.json()) as {
+      hasSavedToken: boolean;
+      canvasBaseUrl: string | null;
+    };
+    expect(resetStatus.hasSavedToken).toBe(true);
+    expect(resetStatus.canvasBaseUrl).toBe(mockCanvasOrigin);
+
+    // GET /api/canvas/courses succeeds with NO ?baseUrl query param because it infers from assignments
+    const coursesRes = await fetch(`${appBaseUrl}/api/canvas/courses`);
+    expect(coursesRes.status).toBe(200);
+    const body = (await coursesRes.json()) as { courses: CanvasCourseSummary[]; baseUrl: string };
+    expect(body.baseUrl).toBe(mockCanvasOrigin);
+    expect(body.courses.map((c) => c.id)).toEqual(['501', '503']);
+
+    // PUT /api/canvas/credentials with only canvasBaseUrl updates host without clearing token
+    const updateHostRes = await fetch(`${appBaseUrl}/api/canvas/credentials`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ canvasBaseUrl: mockCanvasOrigin }),
+    });
+    expect(updateHostRes.status).toBe(200);
+    const updatedStatus = (await updateHostRes.json()) as { hasSavedToken: boolean };
+    expect(updatedStatus.hasSavedToken).toBe(true);
+  }, 30_000);
+
+  it('stores, serves, and updates written Answer Key text and PDF/image files', async () => {
+    const form = new FormData();
+    form.append('name', 'Written With Key');
+    form.append('assignmentType', 'written');
+    form.append('dueDate', '2026-12-10T16:59:00.000Z');
+    form.append('maxScore', '15');
+    form.append('canvasAssignmentUrl', `${mockCanvasOrigin}/courses/501/assignments/801`);
+    form.append('answerKeyText', 'Initial key rubric line');
+    form.append('answerKeyFiles', new Blob([PDF_BYTES], { type: 'application/pdf' }), 'key.pdf');
+    form.append('answerKeyFiles', new Blob([JPG_BYTES], { type: 'image/jpeg' }), 'key-photo.jpg');
+
+    const setupRes = await fetch(`${appBaseUrl}/api/setup/canvas`, {
+      method: 'POST',
+      body: form,
+    });
+    expect(setupRes.status).toBe(200);
+    const state = (await setupRes.json()) as AppStatePayload;
+    const asgId = state.assignment!.id;
+
+    expect(state.assignment!.answerKeyText).toBe('Initial key rubric line');
+    expect(state.assignment!.answerKeyFiles).toEqual(['key.pdf', 'key-photo.jpg']);
+
+    // Verify key PDF file is served via /files/:id/answer-key/:name
+    const keyFileRes = await fetch(`${appBaseUrl}/files/${asgId}/answer-key/key.pdf`);
+    expect(keyFileRes.status).toBe(200);
+    const downloadedPdf = Buffer.from(await keyFileRes.arrayBuffer());
+    expect(downloadedPdf).toEqual(PDF_BYTES);
+
+    // Update text, remove key.pdf, and add key-diagram.png via POST /api/assignments/:id/answer-key
+    const updateForm = new FormData();
+    updateForm.append('answerKeyText', 'Updated key rubric line');
+    updateForm.append('removeFiles', JSON.stringify(['key.pdf']));
+    updateForm.append(
+      'answerKeyFiles',
+      new Blob([INNER_PNG_BYTES], { type: 'image/png' }),
+      'key-diagram.png'
+    );
+
+    const updateRes = await fetch(`${appBaseUrl}/api/assignments/${asgId}/answer-key`, {
+      method: 'POST',
+      body: updateForm,
+    });
+    expect(updateRes.status).toBe(200);
+    const updatedState = (await updateRes.json()) as AppStatePayload;
+    expect(updatedState.assignment!.answerKeyText).toBe('Updated key rubric line');
+    expect(updatedState.assignment!.answerKeyFiles).toEqual(['key-photo.jpg', 'key-diagram.png']);
+
+    // Removed key.pdf returns 404
+    const removedRes = await fetch(`${appBaseUrl}/files/${asgId}/answer-key/key.pdf`);
+    expect(removedRes.status).toBe(404);
+  }, 30_000);
+
+  it('backfills missing courseName on existing Canvas-linked assignments during GET /api/state without changing updatedAt', async () => {
+    const initialStateRes = await fetch(`${appBaseUrl}/api/state`);
+    expect(initialStateRes.status).toBe(200);
+    const initialState = (await initialStateRes.json()) as AppStatePayload;
+    const targetId = initialState.activeAssignmentId!;
+    const asgPath = path.join(tmpWorkspaceDir, 'assignments', targetId, 'assignment.json');
+    const raw = JSON.parse(await fs.readFile(asgPath, 'utf-8')) as Record<string, unknown>;
+
+    const fixedUpdatedAt = '2026-12-01T12:34:56.000Z';
+    delete raw.courseName;
+    raw.updatedAt = fixedUpdatedAt;
+    await fs.writeFile(asgPath, JSON.stringify(raw, null, 2), 'utf-8');
+
+    const stateRes = await fetch(`${appBaseUrl}/api/state`);
+    expect(stateRes.status).toBe(200);
+    const state = (await stateRes.json()) as AppStatePayload;
+
+    expect(state.assignment?.courseName).toBe('953102 — Object Oriented Programming');
+    expect(state.assignments.find((a) => a.id === targetId)?.courseName).toBe(
+      '953102 — Object Oriented Programming'
+    );
+
+    const persisted = JSON.parse(await fs.readFile(asgPath, 'utf-8')) as Record<string, unknown>;
+    expect(persisted.courseName).toBe('953102 — Object Oriented Programming');
+    expect(persisted.updatedAt).toBe(fixedUpdatedAt);
   }, 30_000);
 });

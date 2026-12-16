@@ -20,6 +20,7 @@ import {
   setupAssignment,
   setupCanvasAssignment,
   updateAssignment,
+  updateAssignmentAnswerKey,
 } from '../api/client';
 import type {
   AppStatePayload,
@@ -36,6 +37,7 @@ const props = defineProps<{
   mode: 'create' | 'edit';
   assignment: AssignmentConfig | null;
   hasSavedCanvasToken?: boolean;
+  savedCanvasBaseUrl?: string | null;
 }>();
 
 const emit = defineEmits<{
@@ -44,6 +46,7 @@ const emit = defineEmits<{
 }>();
 
 const name = ref('');
+const courseName = ref('');
 const assignmentType = ref<AssignmentType>('coding');
 const dueDate = ref('');
 const maxScore = ref(10);
@@ -54,6 +57,10 @@ const stdinInput = ref('');
 const timeoutMs = ref(5000);
 const normalizeWhitespace = ref(true);
 const canvasAssignmentUrl = ref('');
+const answerKeyText = ref('');
+const answerKeyPendingFiles = ref<File[]>([]);
+const existingAnswerKeyFiles = ref<string[]>([]);
+const removedAnswerKeyFiles = ref<string[]>([]);
 const rerunAllOnSave = ref(true);
 
 const submissionMode = ref<'canvas' | 'zip' | 'folder'>('zip');
@@ -62,7 +69,7 @@ const submissionFolderFiles = ref<File[]>([]);
 const referenceCsv = ref<File | null>(null);
 
 // Canvas Direct Pull Picker state
-const canvasBaseUrl = ref('https://mango.cmu.ac.th');
+const canvasBaseUrl = ref('');
 const canvasInlineToken = ref('');
 const saveInlineToken = ref(true);
 const canvasCourses = ref<CanvasCourseSummary[]>([]);
@@ -108,6 +115,7 @@ watch(
 
     if (mode === 'edit' && existing) {
       name.value = existing.name;
+      courseName.value = existing.courseName ?? '';
       assignmentType.value = existing.assignmentType ?? 'coding';
       dueDate.value = existing.dueDate;
       maxScore.value = existing.maxScore;
@@ -117,9 +125,14 @@ watch(
       stdinInput.value = existing.stdinInput;
       timeoutMs.value = existing.timeoutMs;
       normalizeWhitespace.value = existing.normalizeWhitespace;
+      answerKeyText.value = existing.answerKeyText ?? '';
+      existingAnswerKeyFiles.value = [...(existing.answerKeyFiles ?? [])];
+      answerKeyPendingFiles.value = [];
+      removedAnswerKeyFiles.value = [];
       rerunAllOnSave.value = true;
     } else {
       name.value = '';
+      courseName.value = '';
       assignmentType.value = 'coding';
       submissionMode.value = props.hasSavedCanvasToken ? 'canvas' : 'zip';
       dueDate.value = getTodayBeforeMidnightIso();
@@ -130,14 +143,19 @@ watch(
       stdinInput.value = '';
       timeoutMs.value = 5000;
       normalizeWhitespace.value = true;
+      answerKeyText.value = '';
+      existingAnswerKeyFiles.value = [];
+      answerKeyPendingFiles.value = [];
+      removedAnswerKeyFiles.value = [];
       canvasAssignmentUrl.value = '';
+      canvasBaseUrl.value = props.savedCanvasBaseUrl ?? '';
       canvasInlineToken.value = '';
       saveInlineToken.value = true;
       canvasAssignments.value = [];
       selectedCourseId.value = '';
       selectedCanvasAssignmentId.value = '';
       pickerNotice.value = '';
-      if (props.hasSavedCanvasToken && canvasCourses.value.length === 0) {
+      if (props.hasSavedCanvasToken && canvasBaseUrl.value && canvasCourses.value.length === 0) {
         void loadCanvasCoursesList();
       }
     }
@@ -182,6 +200,26 @@ function onCsvSelected(event: Event) {
   }
 }
 
+function onAnswerKeyFilesSelected(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const selected = input.files ? Array.from(input.files) : [];
+  if (selected.length > 0) {
+    answerKeyPendingFiles.value = [...answerKeyPendingFiles.value, ...selected];
+  }
+  input.value = '';
+}
+
+function removeExistingAnswerKeyFile(fileName: string) {
+  existingAnswerKeyFiles.value = existingAnswerKeyFiles.value.filter((f) => f !== fileName);
+  if (!removedAnswerKeyFiles.value.includes(fileName)) {
+    removedAnswerKeyFiles.value = [...removedAnswerKeyFiles.value, fileName];
+  }
+}
+
+function removePendingAnswerKeyFile(idx: number) {
+  answerKeyPendingFiles.value = answerKeyPendingFiles.value.filter((_, i) => i !== idx);
+}
+
 async function loadCanvasCoursesList() {
   loadingCourses.value = true;
   pickerNotice.value = '';
@@ -196,12 +234,24 @@ async function loadCanvasCoursesList() {
   }
 }
 
+function formatCanvasCourseLabel(course: CanvasCourseSummary): string {
+  if (course.courseCode && course.name && !course.name.includes(course.courseCode)) {
+    return `${course.courseCode} — ${course.name}`;
+  }
+  return course.name || course.courseCode;
+}
+
 async function onCourseSelected(event: Event) {
   const courseId = (event.target as HTMLSelectElement).value;
   selectedCourseId.value = courseId;
   selectedCanvasAssignmentId.value = '';
   canvasAssignments.value = [];
   if (!courseId) return;
+
+  const selectedCourse = canvasCourses.value.find((c) => c.id === courseId);
+  if (selectedCourse) {
+    courseName.value = formatCanvasCourseLabel(selectedCourse);
+  }
 
   loadingAssignments.value = true;
   pickerNotice.value = '';
@@ -218,8 +268,11 @@ async function onCourseSelected(event: Event) {
   }
 }
 
-function applyCanvasMetaToForm(meta: CanvasAssignmentSummary & { htmlUrl?: string; normalizedUrl?: string }) {
+function applyCanvasMetaToForm(
+  meta: CanvasAssignmentSummary & { htmlUrl?: string; normalizedUrl?: string; courseName?: string }
+) {
   if (meta.name) name.value = meta.name;
+  if (meta.courseName) courseName.value = meta.courseName;
   if (meta.dueAt) {
     const ts = Date.parse(meta.dueAt);
     if (!Number.isNaN(ts)) dueDate.value = new Date(ts).toISOString();
@@ -228,7 +281,14 @@ function applyCanvasMetaToForm(meta: CanvasAssignmentSummary & { htmlUrl?: strin
     maxScore.value = meta.pointsPossible;
   }
   const url = meta.normalizedUrl || meta.htmlUrl;
-  if (url) canvasAssignmentUrl.value = url;
+  if (url) {
+    canvasAssignmentUrl.value = url;
+    try {
+      canvasBaseUrl.value = new URL(url).origin;
+    } catch {
+      // Ignore invalid URL
+    }
+  }
 }
 
 function onCanvasAssignmentSelected(event: Event) {
@@ -279,6 +339,7 @@ async function handleSubmit() {
         }
         const result = await setupCanvasAssignment({
           name: name.value.trim(),
+          courseName: courseName.value.trim() || undefined,
           assignmentType: assignmentType.value,
           dueDate: isoDueDate,
           maxScore: Number(maxScore.value),
@@ -288,6 +349,8 @@ async function handleSubmit() {
           stdinInput: stdinInput.value,
           timeoutMs: Number(timeoutMs.value),
           normalizeWhitespace: normalizeWhitespace.value,
+          answerKeyText: assignmentType.value === 'written' ? answerKeyText.value : undefined,
+          answerKeyFiles: assignmentType.value === 'written' ? answerKeyPendingFiles.value : undefined,
           canvasAssignmentUrl: canvasAssignmentUrl.value.trim(),
           apiToken: canvasInlineToken.value.trim() || undefined,
           saveToken: saveInlineToken.value,
@@ -309,6 +372,7 @@ async function handleSubmit() {
       }
       const result = await setupAssignment({
         name: name.value.trim(),
+        courseName: courseName.value.trim() || undefined,
         assignmentType: assignmentType.value,
         dueDate: isoDueDate,
         maxScore: Number(maxScore.value),
@@ -318,6 +382,8 @@ async function handleSubmit() {
         stdinInput: stdinInput.value,
         timeoutMs: Number(timeoutMs.value),
         normalizeWhitespace: normalizeWhitespace.value,
+        answerKeyText: assignmentType.value === 'written' ? answerKeyText.value : undefined,
+        answerKeyFiles: assignmentType.value === 'written' ? answerKeyPendingFiles.value : undefined,
         canvasAssignmentUrl: canvasAssignmentUrl.value.trim() || undefined,
         submissionZip: submissionMode.value === 'zip' ? submissionZip.value : null,
         submissionFolderFiles:
@@ -326,8 +392,9 @@ async function handleSubmit() {
       });
       emit('completed', result);
     } else if (props.assignment) {
-      const result = await updateAssignment(props.assignment.id, {
+      let result = await updateAssignment(props.assignment.id, {
         name: name.value.trim(),
+        courseName: courseName.value.trim(),
         dueDate: isoDueDate,
         maxScore: Number(maxScore.value),
         expectedOutput: expectedOutput.value,
@@ -336,8 +403,19 @@ async function handleSubmit() {
         stdinInput: stdinInput.value,
         timeoutMs: Number(timeoutMs.value),
         normalizeWhitespace: normalizeWhitespace.value,
+        ...(assignmentType.value === 'written' ? { answerKeyText: answerKeyText.value } : {}),
         rerunAll: rerunAllOnSave.value,
       });
+      if (
+        assignmentType.value === 'written' &&
+        (answerKeyPendingFiles.value.length > 0 || removedAnswerKeyFiles.value.length > 0)
+      ) {
+        result = await updateAssignmentAnswerKey(props.assignment.id, {
+          answerKeyText: answerKeyText.value,
+          addFiles: answerKeyPendingFiles.value,
+          removeFiles: removedAnswerKeyFiles.value,
+        });
+      }
       emit('completed', result);
     }
   } catch (err) {
@@ -429,8 +507,8 @@ async function handleSubmit() {
           </button>
         </div>
 
-        <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
-          <div class="sm:col-span-2">
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-12">
+          <div class="sm:col-span-5">
             <label class="mb-1 block text-xs font-medium text-slate-300">Assignment Name *</label>
             <input
               v-model="name"
@@ -440,7 +518,18 @@ async function handleSubmit() {
               required
             />
           </div>
-          <div>
+          <div class="sm:col-span-5">
+            <label class="mb-1 block text-xs font-medium text-slate-300">
+              Course Name (Optional)
+            </label>
+            <input
+              v-model="courseName"
+              type="text"
+              placeholder="e.g. 953102 — OOP"
+              class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
+            />
+          </div>
+          <div class="sm:col-span-2">
             <label class="mb-1 block text-xs font-medium text-slate-300">Max Score *</label>
             <input
               v-model.number="maxScore"
@@ -458,7 +547,7 @@ async function handleSubmit() {
             <label class="mb-1 block text-xs font-medium text-slate-300">
               Due Date (24h)
             </label>
-            <DeadlinePicker v-model="dueDate" compact />
+            <DeadlinePicker v-model="dueDate" compact direction="past" />
           </div>
           <div v-if="assignmentType === 'coding'" class="sm:col-span-4">
             <label class="mb-1 block text-xs font-medium text-slate-300">
@@ -499,7 +588,7 @@ async function handleSubmit() {
                 "
                 @click="
                   submissionMode = 'canvas';
-                  if (hasSavedCanvasToken && canvasCourses.length === 0) void loadCanvasCoursesList();
+                  if (hasSavedCanvasToken && canvasBaseUrl.trim() && canvasCourses.length === 0) void loadCanvasCoursesList();
                 "
               >
                 <CloudDownload class="h-3 w-3" />
@@ -537,51 +626,71 @@ async function handleSubmit() {
             v-if="submissionMode === 'canvas'"
             class="space-y-3 rounded-xl border border-amber-500/30 bg-slate-950/80 p-3.5"
           >
-            <div v-if="hasSavedCanvasToken" class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <div>
-                <div class="mb-1 flex items-center justify-between">
-                  <label class="text-[11px] font-medium text-slate-300">Course</label>
+            <div v-if="hasSavedCanvasToken" class="space-y-2.5">
+              <div class="space-y-1">
+                <label class="block text-[11px] font-medium text-slate-300">
+                  Mango Canvas Host URL
+                </label>
+                <div class="flex gap-2">
+                  <input
+                    v-model="canvasBaseUrl"
+                    type="url"
+                    placeholder="https://mango-cmu.instructure.com"
+                    class="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
+                  />
                   <button
                     type="button"
-                    class="inline-flex items-center gap-1 text-[10px] text-amber-300 hover:text-amber-200"
-                    :disabled="loadingCourses"
+                    class="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-amber-300 hover:bg-slate-700 disabled:opacity-50"
+                    :disabled="loadingCourses || !canvasBaseUrl.trim()"
                     @click="loadCanvasCoursesList"
                   >
-                    <RefreshCw class="h-2.5 w-2.5" :class="{ 'animate-spin': loadingCourses }" />
-                    Reload
+                    <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': loadingCourses }" />
+                    {{ loadingCourses ? 'Loading...' : 'Load Courses' }}
                   </button>
                 </div>
-                <select
-                  :value="selectedCourseId"
-                  class="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-amber-500 focus:outline-none"
-                  @change="onCourseSelected"
-                >
-                  <option value="">
-                    {{ loadingCourses ? 'Loading courses...' : 'Select course (optional)...' }}
-                  </option>
-                  <option v-for="c in canvasCourses" :key="c.id" :value="c.id">
-                    {{ c.courseCode ? `${c.courseCode} — ${c.name}` : c.name }}
-                  </option>
-                </select>
               </div>
 
-              <div>
-                <label class="mb-1 block text-[11px] font-medium text-slate-300">
-                  Assignment (auto-fills Name, Due, Max)
-                </label>
-                <select
-                  :value="selectedCanvasAssignmentId"
-                  class="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-amber-500 focus:outline-none disabled:opacity-50"
-                  :disabled="!selectedCourseId || loadingAssignments"
-                  @change="onCanvasAssignmentSelected"
-                >
-                  <option value="">
-                    {{ loadingAssignments ? 'Loading assignments...' : 'Select assignment...' }}
-                  </option>
-                  <option v-for="a in canvasAssignments" :key="a.id" :value="a.id">
-                    {{ a.name }}
-                  </option>
-                </select>
+              <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div>
+                  <label class="mb-1 block text-[11px] font-medium text-slate-300">Course</label>
+                  <select
+                    :value="selectedCourseId"
+                    class="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-amber-500 focus:outline-none"
+                    @change="onCourseSelected"
+                  >
+                    <option value="">
+                      {{
+                        loadingCourses
+                          ? 'Loading courses...'
+                          : canvasCourses.length === 0
+                          ? 'Enter host & click Load Courses...'
+                          : 'Select course...'
+                      }}
+                    </option>
+                    <option v-for="c in canvasCourses" :key="c.id" :value="c.id">
+                      {{ formatCanvasCourseLabel(c) }}
+                    </option>
+                  </select>
+                </div>
+
+                <div>
+                  <label class="mb-1 block text-[11px] font-medium text-slate-300">
+                    Assignment (auto-fills Name, Due, Max)
+                  </label>
+                  <select
+                    :value="selectedCanvasAssignmentId"
+                    class="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-amber-500 focus:outline-none disabled:opacity-50"
+                    :disabled="!selectedCourseId || loadingAssignments"
+                    @change="onCanvasAssignmentSelected"
+                  >
+                    <option value="">
+                      {{ loadingAssignments ? 'Loading assignments...' : 'Select assignment...' }}
+                    </option>
+                    <option v-for="a in canvasAssignments" :key="a.id" :value="a.id">
+                      {{ a.name }}
+                    </option>
+                  </select>
+                </div>
               </div>
             </div>
 
@@ -593,7 +702,7 @@ async function handleSubmit() {
                 <input
                   v-model="canvasAssignmentUrl"
                   type="url"
-                  placeholder="https://mango.cmu.ac.th/courses/12345/assignments/67890"
+                  placeholder="https://mango-cmu.instructure.com/courses/12345/assignments/67890"
                   class="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
                 />
                 <button
@@ -705,7 +814,7 @@ async function handleSubmit() {
             <input
               v-model="canvasAssignmentUrl"
               type="url"
-              placeholder="https://mango.cmu.ac.th/courses/12345/assignments/67890"
+              placeholder="https://mango-cmu.instructure.com/courses/12345/assignments/67890"
               class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
             />
             <p v-if="hasSavedCanvasToken" class="text-[11px] text-emerald-400">
@@ -781,6 +890,88 @@ async function handleSubmit() {
             </div>
           </div>
         </template>
+
+        <!-- Written / Handwriting Answer Key -->
+        <div
+          v-else
+          class="space-y-3 rounded-xl border border-indigo-500/30 bg-indigo-950/15 p-3.5"
+        >
+          <div>
+            <h3 class="text-xs font-semibold text-indigo-200">Answer Key (Optional)</h3>
+            <p class="text-[11px] text-slate-400">
+              Shown side-by-side next to each student’s handwritten solution or PDF while grading.
+            </p>
+          </div>
+
+          <div>
+            <label class="mb-1 block text-[11px] font-medium text-slate-300">
+              Key Answer Text / Rubric Notes
+            </label>
+            <textarea
+              v-model="answerKeyText"
+              rows="4"
+              placeholder="Write solution steps, expected numerical answers, or grading rubric..."
+              class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs leading-relaxed text-slate-100 placeholder-slate-500 focus:border-indigo-400 focus:outline-none"
+            />
+          </div>
+
+          <div class="space-y-2">
+            <label class="block text-[11px] font-medium text-slate-300">
+              Upload Key Picture / PDF (.pdf, .png, .jpg, .webp)
+            </label>
+            <label
+              class="flex cursor-pointer items-center gap-2.5 rounded-lg border border-dashed border-slate-600 bg-slate-950/80 px-3 py-2 text-xs hover:border-indigo-400/70"
+            >
+              <Upload class="h-4 w-4 shrink-0 text-indigo-400" />
+              <span class="text-slate-300">
+                Choose key image(s) or PDF(s)...
+              </span>
+              <input
+                type="file"
+                accept=".pdf,.png,.jpg,.jpeg,.webp,.gif"
+                multiple
+                class="hidden"
+                @change="onAnswerKeyFilesSelected"
+              />
+            </label>
+
+            <div
+              v-if="existingAnswerKeyFiles.length > 0 || answerKeyPendingFiles.length > 0"
+              class="flex flex-wrap gap-1.5"
+            >
+              <span
+                v-for="fname in existingAnswerKeyFiles"
+                :key="'existing-' + fname"
+                class="inline-flex items-center gap-1.5 rounded-md border border-indigo-500/40 bg-indigo-500/15 px-2 py-1 font-mono text-[11px] text-indigo-200"
+              >
+                {{ fname }}
+                <button
+                  type="button"
+                  class="text-indigo-300 hover:text-white"
+                  title="Remove file"
+                  @click="removeExistingAnswerKeyFile(fname)"
+                >
+                  <X class="h-3 w-3" />
+                </button>
+              </span>
+              <span
+                v-for="(file, idx) in answerKeyPendingFiles"
+                :key="'pending-' + idx"
+                class="inline-flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-1 font-mono text-[11px] text-amber-200"
+              >
+                {{ file.name }}
+                <button
+                  type="button"
+                  class="text-amber-300 hover:text-white"
+                  title="Remove pending upload"
+                  @click="removePendingAnswerKeyFile(idx)"
+                >
+                  <X class="h-3 w-3" />
+                </button>
+              </span>
+            </div>
+          </div>
+        </div>
       </form>
 
       <div class="flex items-center justify-end gap-2.5 border-t border-slate-800 bg-slate-950/60 px-5 py-3.5">

@@ -45,6 +45,7 @@ export function deleteAssignment(assignmentId: string): Promise<AppStatePayload>
 
 export interface SetupPayload {
   name: string;
+  courseName?: string;
   assignmentType?: AssignmentType;
   dueDate: string;
   maxScore: number;
@@ -55,6 +56,8 @@ export interface SetupPayload {
   timeoutMs: number;
   normalizeWhitespace: boolean;
   canvasAssignmentUrl?: string;
+  answerKeyText?: string;
+  answerKeyFiles?: File[];
   submissionZip?: File | null;
   submissionFolderFiles?: File[];
   referenceCsv?: File | null;
@@ -62,6 +65,7 @@ export interface SetupPayload {
 
 export interface SetupCanvasPayload {
   name: string;
+  courseName?: string;
   assignmentType: AssignmentType;
   dueDate: string;
   maxScore: number;
@@ -71,6 +75,8 @@ export interface SetupCanvasPayload {
   stdinInput: string;
   timeoutMs: number;
   normalizeWhitespace: boolean;
+  answerKeyText?: string;
+  answerKeyFiles?: File[];
   canvasAssignmentUrl: string;
   apiToken?: string;
   saveToken?: boolean;
@@ -80,6 +86,9 @@ export interface SetupCanvasPayload {
 export function setupAssignment(payload: SetupPayload): Promise<AppStatePayload> {
   const form = new FormData();
   form.append('name', payload.name);
+  if (payload.courseName && payload.courseName.trim()) {
+    form.append('courseName', payload.courseName.trim());
+  }
   if (payload.assignmentType) {
     form.append('assignmentType', payload.assignmentType);
   }
@@ -110,6 +119,12 @@ export function setupAssignment(payload: SetupPayload): Promise<AppStatePayload>
   if (payload.referenceCsv) {
     form.append('referenceCsv', payload.referenceCsv);
   }
+  if (typeof payload.answerKeyText === 'string' && payload.answerKeyText.trim()) {
+    form.append('answerKeyText', payload.answerKeyText);
+  }
+  for (const file of payload.answerKeyFiles ?? []) {
+    form.append('answerKeyFiles', file);
+  }
 
   return requestJson<AppStatePayload>('/api/setup', {
     method: 'POST',
@@ -119,6 +134,7 @@ export function setupAssignment(payload: SetupPayload): Promise<AppStatePayload>
 
 export interface UpdateAssignmentPayload {
   name: string;
+  courseName?: string;
   dueDate: string;
   maxScore: number;
   expectedOutput: string;
@@ -127,6 +143,7 @@ export interface UpdateAssignmentPayload {
   stdinInput: string;
   timeoutMs: number;
   normalizeWhitespace: boolean;
+  answerKeyText?: string;
   rerunAll?: boolean;
 }
 
@@ -156,10 +173,13 @@ export function fetchCanvasTokenStatus(): Promise<CanvasTokenStatus> {
 }
 
 export function saveCanvasToken(
-  apiToken: string,
+  apiToken?: string,
   canvasBaseUrl?: string
 ): Promise<CanvasTokenStatus> {
-  const body: { apiToken: string; canvasBaseUrl?: string } = { apiToken };
+  const body: { apiToken?: string; canvasBaseUrl?: string } = {};
+  if (apiToken && apiToken.trim()) {
+    body.apiToken = apiToken.trim();
+  }
   if (canvasBaseUrl && canvasBaseUrl.trim()) {
     body.canvasBaseUrl = canvasBaseUrl.trim();
   }
@@ -197,8 +217,8 @@ export function fetchCanvasAssignments(
 
 export function fetchCanvasAssignmentMeta(
   url: string
-): Promise<CanvasAssignmentSummary & { normalizedUrl: string }> {
-  return requestJson<CanvasAssignmentSummary & { normalizedUrl: string }>(
+): Promise<CanvasAssignmentSummary & { normalizedUrl: string; courseName?: string }> {
+  return requestJson<CanvasAssignmentSummary & { normalizedUrl: string; courseName?: string }>(
     `/api/canvas/assignment-meta?url=${encodeURIComponent(url.trim())}`
   );
 }
@@ -206,6 +226,9 @@ export function fetchCanvasAssignmentMeta(
 export function setupCanvasAssignment(payload: SetupCanvasPayload): Promise<AppStatePayload> {
   const form = new FormData();
   form.append('name', payload.name);
+  if (payload.courseName && payload.courseName.trim()) {
+    form.append('courseName', payload.courseName.trim());
+  }
   form.append('assignmentType', payload.assignmentType);
   form.append('dueDate', payload.dueDate);
   form.append('maxScore', String(payload.maxScore));
@@ -223,10 +246,43 @@ export function setupCanvasAssignment(payload: SetupCanvasPayload): Promise<AppS
   if (payload.referenceCsv) {
     form.append('referenceCsv', payload.referenceCsv);
   }
+  if (typeof payload.answerKeyText === 'string' && payload.answerKeyText.trim()) {
+    form.append('answerKeyText', payload.answerKeyText);
+  }
+  for (const file of payload.answerKeyFiles ?? []) {
+    form.append('answerKeyFiles', file);
+  }
   return requestJson<AppStatePayload>('/api/setup/canvas', {
     method: 'POST',
     body: form,
   });
+}
+
+export function updateAssignmentAnswerKey(
+  assignmentId: string,
+  payload: {
+    answerKeyText?: string;
+    addFiles?: File[];
+    removeFiles?: string[];
+  }
+): Promise<AppStatePayload> {
+  const form = new FormData();
+  if (typeof payload.answerKeyText === 'string') {
+    form.append('answerKeyText', payload.answerKeyText);
+  }
+  if (payload.removeFiles && payload.removeFiles.length > 0) {
+    form.append('removeFiles', JSON.stringify(payload.removeFiles));
+  }
+  for (const file of payload.addFiles ?? []) {
+    form.append('answerKeyFiles', file);
+  }
+  return requestJson<AppStatePayload>(
+    `/api/assignments/${encodeURIComponent(assignmentId)}/answer-key`,
+    {
+      method: 'POST',
+      body: form,
+    }
+  );
 }
 
 export function syncCanvasSubmissions(
@@ -371,4 +427,8 @@ export function getStudentFileUrl(
   return `/files/${encodeURIComponent(assignmentId)}/students/${encodeURIComponent(
     studentId
   )}/${encodedParts}`;
+}
+
+export function getAnswerKeyFileUrl(assignmentId: string, fileName: string): string {
+  return `/files/${encodeURIComponent(assignmentId)}/answer-key/${encodeURIComponent(fileName)}`;
 }

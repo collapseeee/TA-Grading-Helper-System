@@ -394,7 +394,14 @@ export async function fetchCanvasSubmissions(params: {
   return results;
 }
 
-const TEACHING_ROLES = new Set(['ta', 'teacher', 'designer']);
+const TEACHING_ROLES = new Set([
+  'ta',
+  'taenrollment',
+  'teacher',
+  'teacherenrollment',
+  'designer',
+  'designerenrollment',
+]);
 
 export async function fetchCanvasCourses(params: {
   baseUrl: string;
@@ -430,7 +437,14 @@ export async function fetchCanvasCourses(params: {
       if (rec.id === undefined || rec.id === null) continue;
       const rawEnrollments = Array.isArray(rec.enrollments) ? rec.enrollments : [];
       const roles = rawEnrollments
-        .map((e) => (e && typeof e === 'object' ? String((e as Record<string, unknown>).type || '').toLowerCase() : ''))
+        .flatMap((e) => {
+          if (!e || typeof e !== 'object') return [];
+          const recE = e as Record<string, unknown>;
+          return [
+            typeof recE.type === 'string' ? recE.type.trim().toLowerCase() : '',
+            typeof recE.role === 'string' ? recE.role.trim().toLowerCase() : '',
+          ];
+        })
         .filter(Boolean);
 
       const term =
@@ -454,6 +468,38 @@ export async function fetchCanvasCourses(params: {
     (c) => c.roles.length === 0 || c.roles.some((r) => TEACHING_ROLES.has(r))
   );
   return teaching.length > 0 ? teaching : all;
+}
+
+/**
+ * Best-effort read-only GET of a Canvas course's formatted display name
+ * (`"<course_code> — <name>"` or `"<name>"`). Returns `null` if unavailable or on error.
+ */
+export async function fetchCanvasCourseName(params: {
+  baseUrl: string;
+  courseId: string;
+  apiToken: string;
+  fetchImpl?: typeof fetch;
+}): Promise<string | null> {
+  const token = params.apiToken.trim();
+  if (!token || !params.courseId.trim()) return null;
+
+  try {
+    const fetchFn = params.fetchImpl ?? fetch;
+    const expectedOrigin = parseCanvasBaseUrl(params.baseUrl);
+    const url = `${expectedOrigin}/api/v1/courses/${encodeURIComponent(params.courseId.trim())}`;
+    const { data } = await fetchSameOriginJson(url, expectedOrigin, token, fetchFn);
+    if (!data || typeof data !== 'object') return null;
+    const rec = data as Record<string, unknown>;
+    const name = typeof rec.name === 'string' ? rec.name.trim() : '';
+    const courseCode = typeof rec.course_code === 'string' ? rec.course_code.trim() : '';
+    if (!name && !courseCode) return null;
+    if (courseCode && name && !name.includes(courseCode)) {
+      return `${courseCode} — ${name}`;
+    }
+    return name || courseCode;
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchCanvasAssignments(params: {

@@ -19,6 +19,7 @@ export type SubmissionStatus =
 export interface AssignmentConfig {
   id: string;
   name: string;
+  courseName?: string;
   assignmentType?: AssignmentType;
   dueDate: string;
   maxScore: number;
@@ -29,6 +30,8 @@ export interface AssignmentConfig {
   stdinInput: string;
   timeoutMs: number;
   normalizeWhitespace: boolean;
+  answerKeyText?: string;
+  answerKeyFiles?: string[];
   canvasAssignmentUrl?: string;
   canvasCourseId?: string;
   canvasAssignmentId?: string;
@@ -85,6 +88,7 @@ export interface StudentSubmission {
 export interface AssignmentSummary {
   id: string;
   name: string;
+  courseName?: string;
   dueDate: string;
   maxScore: number;
   createdAt: string;
