@@ -58,6 +58,7 @@ const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
 export interface ParsedCanvasEntry {
   studentId: string;
   studentName: string;
+  canvasUserId?: string;
   isCanvasLate: boolean;
   actualName: string;
 }
@@ -135,6 +136,7 @@ export function parseCanvasEntryPath(relPath: string): ParsedCanvasEntry | null 
     return {
       studentId: noNameMatch.groups.studentId,
       studentName: '-',
+      canvasUserId: noNameMatch.groups.subId,
       isCanvasLate: Boolean(noNameMatch.groups.late),
       actualName: noNameMatch.groups.actualName,
     };
@@ -146,6 +148,7 @@ export function parseCanvasEntryPath(relPath: string): ParsedCanvasEntry | null 
     return {
       studentId: primary.groups.studentId,
       studentName: primary.groups.studentName.trim() || '-',
+      canvasUserId: primary.groups.subId,
       isCanvasLate: Boolean(primary.groups.late),
       actualName: primary.groups.actualName,
     };
@@ -157,6 +160,7 @@ export function parseCanvasEntryPath(relPath: string): ParsedCanvasEntry | null 
     return {
       studentId: underscoreId.groups.studentId,
       studentName: underscoreId.groups.studentName.replace(/_/g, ' ').trim() || '-',
+      canvasUserId: underscoreId.groups.subId,
       isCanvasLate: Boolean(underscoreId.groups.late),
       actualName: underscoreId.groups.actualName,
     };
@@ -168,6 +172,7 @@ export function parseCanvasEntryPath(relPath: string): ParsedCanvasEntry | null 
     return {
       studentId: legacyNumeric.groups.studentId,
       studentName: legacyNumeric.groups.studentName.trim() || '-',
+      canvasUserId: legacyNumeric.groups.subId,
       isCanvasLate: Boolean(legacyNumeric.groups.late),
       actualName: legacyNumeric.groups.actualName,
     };
@@ -181,6 +186,7 @@ export function parseCanvasEntryPath(relPath: string): ParsedCanvasEntry | null 
     return {
       studentId: isPureDigits ? key : sanitizeStudentId(key),
       studentName: isPureDigits ? '-' : key.replace(/_/g, ' ').trim() || '-',
+      canvasUserId: keyMatch.groups.subId,
       isCanvasLate: Boolean(keyMatch.groups.late),
       actualName: keyMatch.groups.actualName,
     };
@@ -686,15 +692,17 @@ export async function ingestSubmissionEntries(
       continue;
     }
 
-    const { studentId, studentName, isCanvasLate, actualName } = parsed;
+    const { studentId, studentName, canvasUserId, isCanvasLate, actualName } = parsed;
     const entrySubmittedIso = toValidSubmittedIso(entry.lastModifiedMs);
     if (!students[studentId]) {
       students[studentId] = {
         studentId,
         studentName,
+        ...(canvasUserId ? { canvasUserId } : {}),
         isCanvasLate,
         latePenaltyTier: isCanvasLate ? 'WEEK_1' : 'NONE',
         submittedAt: entrySubmittedIso,
+        ...(entrySubmittedIso ? { submittedAtSource: 'file_mtime' as const } : {}),
         status: 'UNCOMPILED',
         javaFiles: [],
         csvFiles: [],
@@ -709,6 +717,9 @@ export async function ingestSubmissionEntries(
         updatedAt: now,
       };
     } else {
+      if (!students[studentId].canvasUserId && canvasUserId) {
+        students[studentId].canvasUserId = canvasUserId;
+      }
       if (isCanvasLate) {
         students[studentId].isCanvasLate = true;
         if (students[studentId].latePenaltyTier === 'NONE') {
@@ -721,6 +732,7 @@ export async function ingestSubmissionEntries(
           Date.parse(entrySubmittedIso) > Date.parse(students[studentId].submittedAt!))
       ) {
         students[studentId].submittedAt = entrySubmittedIso;
+        students[studentId].submittedAtSource = 'file_mtime';
       }
       if (students[studentId].studentName === '-' && studentName !== '-') {
         students[studentId].studentName = studentName;

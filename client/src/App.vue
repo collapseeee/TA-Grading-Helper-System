@@ -4,8 +4,10 @@ import {
   AlertTriangle,
   ArrowLeft,
   CheckCircle2,
+  CloudDownload,
   FolderPlus,
   GraduationCap,
+  KeyRound,
   Loader2,
   Play,
   RefreshCw,
@@ -21,10 +23,16 @@ import {
   selectAssignment,
 } from './api/client';
 import CompileTriageView from './components/CompileTriageView.vue';
+import CanvasSyncModal from './components/CanvasSyncModal.vue';
 import GradingWorkspace from './components/GradingWorkspace.vue';
 import LandingPage from './components/LandingPage.vue';
 import SetupUploadModal from './components/SetupUploadModal.vue';
-import type { AppStatePayload, AssignmentSummary, StudentSubmission } from './types';
+import type {
+  AppStatePayload,
+  AssignmentSummary,
+  CanvasTokenStatus,
+  StudentSubmission,
+} from './types';
 
 const state = ref<AppStatePayload>({
   assignments: [],
@@ -44,6 +52,16 @@ const triageFocusStudentId = ref<string | null>(null);
 
 const setupModalOpen = ref(false);
 const setupModalMode = ref<'create' | 'edit'>('create');
+const canvasSyncModalOpen = ref(false);
+const canvasSyncWarning = ref('');
+const canvasTokenStatus = computed<CanvasTokenStatus>(
+  () =>
+    state.value.canvasTokenStatus ?? {
+      hasSavedToken: false,
+      tokenHint: null,
+      updatedAt: null,
+    }
+);
 const deleteTarget = ref<{ id: string; name: string } | null>(null);
 const deleting = ref(false);
 
@@ -73,6 +91,7 @@ function applyAppState(payload: AppStatePayload, autoSelectTriage = false) {
   if (payload.unparsedFiles && payload.unparsedFiles.length > 0) {
     unparsedWarning.value = payload.unparsedFiles;
   }
+  canvasSyncWarning.value = payload.canvasSyncWarning ?? '';
 
   const exists = payload.students.some(
     (s) => s.studentId === selectedStudentId.value
@@ -237,6 +256,13 @@ function closeTriage(studentId?: string) {
   viewMode.value = 'workspace';
 }
 
+function handleTokenUpdated(status: CanvasTokenStatus) {
+  state.value = {
+    ...state.value,
+    canvasTokenStatus: status,
+  };
+}
+
 onMounted(loadInitialState);
 </script>
 
@@ -260,6 +286,22 @@ onMounted(loadInitialState);
                 TA Grading Helper
               </span>
             </div>
+          </button>
+
+          <button
+            v-if="viewMode === 'landing'"
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+            title="Manage global Mango Canvas API token reused across all assignments"
+            @click="canvasSyncModalOpen = true"
+          >
+            <KeyRound class="h-3.5 w-3.5 text-amber-400" />
+            <span>Canvas Token</span>
+            <span
+              v-if="canvasTokenStatus.hasSavedToken"
+              class="h-1.5 w-1.5 rounded-full bg-emerald-400"
+              title="Saved locally"
+            />
           </button>
 
           <button
@@ -304,6 +346,21 @@ onMounted(loadInitialState);
             >
               <Settings2 class="h-3.5 w-3.5" />
               Settings
+            </button>
+
+            <button
+              type="button"
+              class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+              title="Sync exact submission timestamps & lateness from Mango Canvas"
+              @click="canvasSyncModalOpen = true"
+            >
+              <CloudDownload class="h-3.5 w-3.5 text-amber-400" />
+              <span>Sync Canvas</span>
+              <span
+                v-if="state.assignment.canvasSyncedAt"
+                class="h-1.5 w-1.5 rounded-full bg-emerald-400"
+                title="Synced with Mango Canvas"
+              />
             </button>
 
             <button
@@ -426,6 +483,16 @@ onMounted(loadInitialState);
       </button>
     </div>
 
+    <div
+      v-if="canvasSyncWarning"
+      class="flex shrink-0 items-center justify-between border-b border-amber-500/30 bg-amber-950/30 px-4 py-2 text-xs text-amber-200"
+    >
+      <span>Canvas auto-sync notice: {{ canvasSyncWarning }}</span>
+      <button type="button" class="text-slate-400 hover:text-white" @click="canvasSyncWarning = ''">
+        <X class="h-4 w-4" />
+      </button>
+    </div>
+
     <!-- Main Body -->
     <div v-if="loading" class="flex flex-1 items-center justify-center text-sm text-slate-400">
       <Loader2 class="mr-2.5 h-5 w-5 animate-spin text-amber-400" />
@@ -457,6 +524,7 @@ onMounted(loadInitialState);
         @update:selected-student-id="selectedStudentId = $event"
         @student-updated="handleStudentUpdated"
         @open-triage="openTriage"
+        @open-canvas-sync="canvasSyncModalOpen = true"
       />
     </template>
 
@@ -474,8 +542,19 @@ onMounted(loadInitialState);
       :open="setupModalOpen"
       :mode="setupModalMode"
       :assignment="state.assignment"
+      :has-saved-canvas-token="canvasTokenStatus.hasSavedToken"
       @close="setupModalOpen = false"
       @completed="handleSetupCompleted"
+    />
+
+    <!-- Canvas Sync / Global Token Modal -->
+    <CanvasSyncModal
+      :open="canvasSyncModalOpen"
+      :assignment="viewMode === 'landing' ? null : state.assignment"
+      :token-status="canvasTokenStatus"
+      @close="canvasSyncModalOpen = false"
+      @token-updated="handleTokenUpdated"
+      @synced="applyAppState($event.state)"
     />
 
     <!-- Delete Confirmation Modal -->

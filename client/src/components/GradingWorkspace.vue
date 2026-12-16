@@ -5,6 +5,7 @@ import Prism from 'prismjs';
 import 'prismjs/components/prism-java';
 import {
   AlertTriangle,
+  Calendar,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -43,7 +44,7 @@ import {
   syncLateCommentNote,
 } from '../utils/late';
 import { getStatusMeta } from '../utils/status';
-import { getTodayBeforeMidnightIso } from '../utils/deadline';
+import { formatDateTime24, getTodayBeforeMidnightIso } from '../utils/deadline';
 import DeadlinePicker from './DeadlinePicker.vue';
 import StudentSidebar from './StudentSidebar.vue';
 
@@ -57,7 +58,15 @@ const emit = defineEmits<{
   (e: 'update:selectedStudentId', id: string | null): void;
   (e: 'student-updated', student: StudentSubmission): void;
   (e: 'open-triage', studentId: string): void;
+  (e: 'open-canvas-sync'): void;
 }>();
+
+function isVerifiedSubmittedAt(student: StudentSubmission): boolean {
+  return Boolean(
+    formatDateTime24(student.submittedAt) &&
+      (student.submittedAtSource === 'canvas_api' || student.submittedAtSource === 'resubmit')
+  );
+}
 
 const searchQuery = ref('');
 const activeFilter = ref<SidebarFilter>('all');
@@ -609,6 +618,30 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
                 {{ getLateBadgeLabel(currentStudent.latePenaltyTier, currentStudent.isCanvasLate) }}
               </span>
               <span
+                v-if="isVerifiedSubmittedAt(currentStudent)"
+                data-testid="student-submitted-at"
+                class="inline-flex items-center gap-1 rounded bg-slate-800/80 px-2 py-0.5 font-mono text-[11px] text-slate-300"
+                :title="
+                  currentStudent.submittedAtSource === 'resubmit'
+                    ? `Resubmission time: ${formatDateTime24(currentStudent.submittedAt)}`
+                    : `Verified from Mango Canvas: ${formatDateTime24(currentStudent.submittedAt)}`
+                "
+              >
+                <Calendar class="h-3 w-3 text-slate-400" />
+                Submitted {{ formatDateTime24(currentStudent.submittedAt) }}
+              </span>
+              <button
+                v-else
+                type="button"
+                data-testid="sync-canvas-time-btn"
+                class="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-slate-800/60 px-2 py-0.5 text-[11px] text-slate-400 hover:border-amber-500/40 hover:text-amber-300"
+                title="Archive timestamps only reflect download time. Click to sync exact submission timestamps from Mango Canvas."
+                @click="emit('open-canvas-sync')"
+              >
+                <Calendar class="h-3 w-3" />
+                Sync Canvas for submit time
+              </button>
+              <span
                 v-if="currentStudent.execution"
                 class="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300"
               >
@@ -1025,12 +1058,21 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
                 Late Judgement
               </span>
               <span
-                v-if="currentStudent.submittedAt"
-                class="text-[10px] text-slate-400"
-                :title="new Date(currentStudent.submittedAt).toLocaleString()"
+                v-if="isVerifiedSubmittedAt(currentStudent)"
+                data-testid="late-submitted-at"
+                class="font-mono text-[10px] text-slate-400"
+                :title="`Submitted: ${formatDateTime24(currentStudent.submittedAt)}`"
               >
-                {{ new Date(currentStudent.submittedAt).toLocaleDateString() }}
+                {{ formatDateTime24(currentStudent.submittedAt) }}
               </span>
+              <button
+                v-else
+                type="button"
+                class="text-[10px] text-slate-400 underline hover:text-amber-300"
+                @click="emit('open-canvas-sync')"
+              >
+                Sync Canvas time
+              </button>
             </div>
             <div class="grid grid-cols-3 gap-1">
               <button

@@ -10,6 +10,7 @@ const props = defineProps<{
   open: boolean;
   mode: 'create' | 'edit';
   assignment: AssignmentConfig | null;
+  hasSavedCanvasToken?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -26,6 +27,7 @@ const cliArgs = ref('');
 const stdinInput = ref('');
 const timeoutMs = ref(5000);
 const normalizeWhitespace = ref(true);
+const canvasAssignmentUrl = ref('');
 const rerunAllOnSave = ref(true);
 
 const submissionMode = ref<'zip' | 'folder'>('zip');
@@ -86,6 +88,7 @@ watch(
       stdinInput.value = '';
       timeoutMs.value = 5000;
       normalizeWhitespace.value = true;
+      canvasAssignmentUrl.value = '';
     }
   },
   { immediate: true }
@@ -160,6 +163,7 @@ async function handleSubmit() {
         stdinInput: stdinInput.value,
         timeoutMs: Number(timeoutMs.value),
         normalizeWhitespace: normalizeWhitespace.value,
+        canvasAssignmentUrl: canvasAssignmentUrl.value.trim() || undefined,
         submissionZip: submissionMode.value === 'zip' ? submissionZip.value : null,
         submissionFolderFiles:
           submissionMode.value === 'folder' ? submissionFolderFiles.value : undefined,
@@ -286,6 +290,24 @@ async function handleSubmit() {
               class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
             />
           </div>
+        </div>
+
+        <div v-if="mode === 'create'" class="space-y-1">
+          <label class="block text-xs font-medium text-slate-300">
+            Mango Canvas Assignment URL (Optional)
+          </label>
+          <input
+            v-model="canvasAssignmentUrl"
+            type="url"
+            placeholder="https://mango.cmu.ac.th/courses/12345/assignments/67890"
+            class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
+          />
+          <p v-if="hasSavedCanvasToken" class="text-[11px] text-emerald-400">
+            Saved Canvas token detected — submission dates &amp; lateness will sync automatically on creation.
+          </p>
+          <p v-else class="text-[11px] text-slate-500">
+            Save your Canvas token once under Canvas Token / Sync Canvas to auto-sync submission timestamps on creation.
+          </p>
         </div>
 
         <div v-if="mode === 'create'" class="grid grid-cols-1 gap-4 sm:grid-cols-2">
