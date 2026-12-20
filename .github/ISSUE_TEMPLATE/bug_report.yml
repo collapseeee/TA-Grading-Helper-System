@@ -1,0 +1,100 @@
+name: Bug Report
+description: Report a bug, unexpected behavior, or grading/sync issue in TA-GHS
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue with **TA-GHS**!
+        **Security reminder:** Please do **not** paste Mango Canvas personal access tokens, `workspace/canvas-credentials.json`, or sensitive student data (real names/IDs/submissions) in public issues.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      description: Which part of TA-GHS is affected?
+      options:
+        - "Assignment Setup & Upload (ZIP / Folder)"
+        - "Mango Canvas Direct Pull / API Sync"
+        - "Java Compilation, Execution & Auto-Grading"
+        - "Written / Handwriting Mode & Answer Key"
+        - "Late Penalty / Deadline Calculation"
+        - "Grading Workspace & Student Sidebar"
+        - "Assignment List & Course Filtering"
+        - "Other"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Assignment Mode
+      description: Which assignment mode were you using when this occurred?
+      options:
+        - "Coding (Java)"
+        - "Handwriting / Written Exercise"
+        - "Both / Not Applicable"
+    validations:
+      required: false
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened?
+      description: A clear and concise description of the bug.
+      placeholder: Describe what went wrong...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What did you expect to happen instead?
+      placeholder: Describe the expected result...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Exact steps so we can reproduce the issue reliably.
+      placeholder: |
+        1. Go to ...
+        2. Click on ...
+        3. Upload / select ...
+        4. See error ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Your local runtime environment details.
+      value: |
+        - OS: (e.g., Windows 11, macOS 15, Ubuntu 24.04)
+        - Node.js version:
+        - JDK version (`java -version`):
+        - Browser:
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Screenshots / Logs / Error Output
+      description: Paste any sanitized server/browser error output or drag-and-drop screenshots here.
+      placeholder: Paste sanitized error messages or stack traces...
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Privacy & Security Check
+      options:
+        - label: I confirm no Mango Canvas personal access token or private student data is included in this report.
+          required: true
