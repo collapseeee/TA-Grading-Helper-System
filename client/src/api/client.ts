@@ -55,6 +55,7 @@ export interface SetupPayload {
   stdinInput: string;
   timeoutMs: number;
   normalizeWhitespace: boolean;
+  stripInteractivePrompts?: boolean;
   canvasAssignmentUrl?: string;
   answerKeyText?: string;
   answerKeyFiles?: File[];
@@ -75,6 +76,7 @@ export interface SetupCanvasPayload {
   stdinInput: string;
   timeoutMs: number;
   normalizeWhitespace: boolean;
+  stripInteractivePrompts?: boolean;
   answerKeyText?: string;
   answerKeyFiles?: File[];
   canvasAssignmentUrl: string;
@@ -100,6 +102,9 @@ export function setupAssignment(payload: SetupPayload): Promise<AppStatePayload>
   form.append('stdinInput', payload.stdinInput);
   form.append('timeoutMs', String(payload.timeoutMs));
   form.append('normalizeWhitespace', String(payload.normalizeWhitespace));
+  if (typeof payload.stripInteractivePrompts === 'boolean') {
+    form.append('stripInteractivePrompts', String(payload.stripInteractivePrompts));
+  }
   if (payload.canvasAssignmentUrl && payload.canvasAssignmentUrl.trim()) {
     form.append('canvasAssignmentUrl', payload.canvasAssignmentUrl.trim());
   }
@@ -143,6 +148,7 @@ export interface UpdateAssignmentPayload {
   stdinInput: string;
   timeoutMs: number;
   normalizeWhitespace: boolean;
+  stripInteractivePrompts?: boolean;
   answerKeyText?: string;
   rerunAll?: boolean;
 }
@@ -238,6 +244,9 @@ export function setupCanvasAssignment(payload: SetupCanvasPayload): Promise<AppS
   form.append('stdinInput', payload.stdinInput);
   form.append('timeoutMs', String(payload.timeoutMs));
   form.append('normalizeWhitespace', String(payload.normalizeWhitespace));
+  if (typeof payload.stripInteractivePrompts === 'boolean') {
+    form.append('stripInteractivePrompts', String(payload.stripInteractivePrompts));
+  }
   form.append('canvasAssignmentUrl', payload.canvasAssignmentUrl);
   if (payload.apiToken && payload.apiToken.trim()) {
     form.append('apiToken', payload.apiToken.trim());

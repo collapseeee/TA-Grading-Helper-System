@@ -30,6 +30,7 @@ import type {
   CanvasCourseSummary,
 } from '../types';
 import { getTodayBeforeMidnightIso } from '../utils/deadline';
+import { sanitizeStdinInput, splitStdinLines } from '../utils/interactiveOutput';
 import DeadlinePicker from './DeadlinePicker.vue';
 
 const props = defineProps<{
@@ -56,6 +57,8 @@ const cliArgs = ref('');
 const stdinInput = ref('');
 const timeoutMs = ref(5000);
 const normalizeWhitespace = ref(true);
+const stripInteractivePrompts = ref(false);
+let stripPromptsManuallyToggled = false;
 const canvasAssignmentUrl = ref('');
 const answerKeyText = ref('');
 const answerKeyPendingFiles = ref<File[]>([]);
@@ -91,6 +94,25 @@ const ALWAYS_IGNORED_FOLDER_SEGMENTS = new Set([
 
 const BUILD_OUTPUT_SEGMENTS = new Set(['bin', 'target', 'build']);
 
+const stdinPreviewLines = computed(() =>
+  splitStdinLines(sanitizeStdinInput(stdinInput.value))
+);
+
+const stdinEndsWithBlankLine = computed(
+  () =>
+    stdinPreviewLines.value.length > 0 &&
+    stdinPreviewLines.value[stdinPreviewLines.value.length - 1] === ''
+);
+
+function appendBlankEnterLine() {
+  if (!stdinInput.value) {
+    stdinInput.value = '\n';
+    return;
+  }
+  const base = sanitizeStdinInput(stdinInput.value);
+  stdinInput.value = `${base}\n`;
+}
+
 const folderSummaryLabel = computed(() => {
   if (submissionFolderFiles.value.length === 0) {
     return 'Choose extracted submissions folder...';
@@ -125,6 +147,9 @@ watch(
       stdinInput.value = existing.stdinInput;
       timeoutMs.value = existing.timeoutMs;
       normalizeWhitespace.value = existing.normalizeWhitespace;
+      stripInteractivePrompts.value =
+        existing.stripInteractivePrompts ?? existing.stdinInput.trim().length > 0;
+      stripPromptsManuallyToggled = existing.stripInteractivePrompts !== undefined;
       answerKeyText.value = existing.answerKeyText ?? '';
       existingAnswerKeyFiles.value = [...(existing.answerKeyFiles ?? [])];
       answerKeyPendingFiles.value = [];
@@ -143,6 +168,8 @@ watch(
       stdinInput.value = '';
       timeoutMs.value = 5000;
       normalizeWhitespace.value = true;
+      stripInteractivePrompts.value = false;
+      stripPromptsManuallyToggled = false;
       answerKeyText.value = '';
       existingAnswerKeyFiles.value = [];
       answerKeyPendingFiles.value = [];
@@ -162,6 +189,12 @@ watch(
   },
   { immediate: true }
 );
+
+watch(stdinInput, (val) => {
+  if (!stripPromptsManuallyToggled) {
+    stripInteractivePrompts.value = val.trim().length > 0;
+  }
+});
 
 function onZipSelected(event: Event) {
   const input = event.target as HTMLInputElement;
@@ -349,6 +382,7 @@ async function handleSubmit() {
           stdinInput: stdinInput.value,
           timeoutMs: Number(timeoutMs.value),
           normalizeWhitespace: normalizeWhitespace.value,
+          stripInteractivePrompts: stripInteractivePrompts.value,
           answerKeyText: assignmentType.value === 'written' ? answerKeyText.value : undefined,
           answerKeyFiles: assignmentType.value === 'written' ? answerKeyPendingFiles.value : undefined,
           canvasAssignmentUrl: canvasAssignmentUrl.value.trim(),
@@ -382,6 +416,7 @@ async function handleSubmit() {
         stdinInput: stdinInput.value,
         timeoutMs: Number(timeoutMs.value),
         normalizeWhitespace: normalizeWhitespace.value,
+        stripInteractivePrompts: stripInteractivePrompts.value,
         answerKeyText: assignmentType.value === 'written' ? answerKeyText.value : undefined,
         answerKeyFiles: assignmentType.value === 'written' ? answerKeyPendingFiles.value : undefined,
         canvasAssignmentUrl: canvasAssignmentUrl.value.trim() || undefined,
@@ -403,6 +438,7 @@ async function handleSubmit() {
         stdinInput: stdinInput.value,
         timeoutMs: Number(timeoutMs.value),
         normalizeWhitespace: normalizeWhitespace.value,
+        stripInteractivePrompts: stripInteractivePrompts.value,
         ...(assignmentType.value === 'written' ? { answerKeyText: answerKeyText.value } : {}),
         rerunAll: rerunAllOnSave.value,
       });
@@ -850,6 +886,17 @@ async function handleSubmit() {
                 Normalize trailing spaces &amp; trailing blank lines when comparing output
               </label>
 
+              <label class="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+                <input
+                  v-model="stripInteractivePrompts"
+                  data-testid="strip-interactive-prompts-checkbox"
+                  type="checkbox"
+                  class="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-amber-500"
+                  @change="stripPromptsManuallyToggled = true"
+                />
+                Separate interactive stdin prompts from final output before comparing
+              </label>
+
               <label
                 v-if="mode === 'edit'"
                 class="flex cursor-pointer items-center gap-2 text-xs text-amber-300"
@@ -866,15 +913,50 @@ async function handleSubmit() {
 
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
-              <label class="mb-1 block text-xs font-medium text-slate-300">
-                Simulated <code class="text-sky-300">stdin</code> Input (for Scanner)
-              </label>
+              <div class="mb-1 flex items-center justify-between gap-2">
+                <label class="block text-xs font-medium text-slate-300">
+                  Simulated <code class="text-sky-300">stdin</code> Input (for Scanner)
+                </label>
+                <button
+                  type="button"
+                  data-testid="add-blank-enter-btn"
+                  class="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] font-medium text-amber-300 hover:border-amber-500/50 hover:bg-slate-800"
+                  title="Append an empty Enter line to stop Scanner loops"
+                  @click="appendBlankEnterLine"
+                >
+                  + Blank &lt;Enter&gt; line
+                </button>
+              </div>
               <textarea
                 v-model="stdinInput"
                 rows="5"
                 placeholder="1&#10;2&#10;exit"
                 class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
               />
+              <div
+                v-if="stdinPreviewLines.length > 0"
+                data-testid="stdin-preview-bar"
+                class="mt-1.5 flex flex-wrap items-center gap-2 text-[11px]"
+              >
+                <span class="font-mono text-slate-300">
+                  {{ stdinPreviewLines.length }} line{{ stdinPreviewLines.length === 1 ? '' : 's' }} sent
+                </span>
+                <span
+                  v-if="stdinEndsWithBlankLine"
+                  class="rounded border border-emerald-500/35 bg-emerald-500/15 px-1.5 py-0.5 font-medium text-emerald-300"
+                >
+                  Ends with &lt;Enter&gt;
+                </span>
+                <span
+                  v-else
+                  class="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-medium text-slate-400"
+                >
+                  No trailing &lt;Enter&gt;
+                </span>
+              </div>
+              <p class="mt-1 text-[11px] text-slate-400">
+                Trailing spaces on each line are automatically trimmed; leave a blank line at the end to simulate pressing Enter to stop.
+              </p>
             </div>
 
             <div>

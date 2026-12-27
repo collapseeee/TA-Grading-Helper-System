@@ -21,6 +21,7 @@ import {
   RotateCcw,
   Save,
   SlidersHorizontal,
+  Terminal,
   X,
 } from 'lucide-vue-next';
 import {
@@ -45,6 +46,10 @@ import {
 } from '../utils/late';
 import { getStatusMeta } from '../utils/status';
 import { formatDateTime24, getTodayBeforeMidnightIso } from '../utils/deadline';
+import {
+  separatePromptsFromOutputClient,
+  splitStdinLines,
+} from '../utils/interactiveOutput';
 import DeadlinePicker from './DeadlinePicker.vue';
 import StudentSidebar from './StudentSidebar.vue';
 import WrittenViewer from './WrittenViewer.vue';
@@ -94,8 +99,56 @@ const rerunning = ref(false);
 // Warnings collapsible
 const showStderrBanner = ref(true);
 
+// Output diff view mode ('clean' strips repeated interactive stdin prompts)
+const stdoutViewMode = ref<'clean' | 'raw'>('clean');
+
+const effectiveStudentStdin = computed(
+  () => currentStudent.value?.customStdin ?? props.assignment.stdinInput ?? ''
+);
+
+const isPromptStrippingActive = computed(
+  () =>
+    effectiveStudentStdin.value.trim().length > 0 &&
+    props.assignment.stripInteractivePrompts !== false
+);
+
+const resolvedExecutionOutputs = computed(() => {
+  const exec = currentStudent.value?.execution;
+  if (!exec) {
+    return { rawStdout: '', cleanStdout: '', interactiveTranscript: '' };
+  }
+  const stdin = effectiveStudentStdin.value;
+  if (exec.cleanStdout !== undefined) {
+    return {
+      rawStdout: exec.rawStdout ?? exec.stdout,
+      cleanStdout: exec.cleanStdout,
+      interactiveTranscript: exec.interactiveTranscript ?? '',
+    };
+  }
+  if (stdin.trim().length > 0) {
+    return separatePromptsFromOutputClient(exec.stdout, stdin);
+  }
+  return {
+    rawStdout: exec.rawStdout ?? exec.stdout,
+    cleanStdout: exec.stdout,
+    interactiveTranscript: exec.interactiveTranscript ?? '',
+  };
+});
+
+const showStdoutModeToggle = computed(
+  () =>
+    isPromptStrippingActive.value ||
+    Boolean(resolvedExecutionOutputs.value.interactiveTranscript)
+);
+
+const stdinLinesDisplay = computed(() => splitStdinLines(effectiveStudentStdin.value));
+
 // Artifact tabs
-type ArtifactTab = { kind: 'java'; path: string } | { kind: 'screenshots' } | { kind: 'csvs' };
+type ArtifactTab =
+  | { kind: 'java'; path: string }
+  | { kind: 'screenshots' }
+  | { kind: 'csvs' }
+  | { kind: 'transcript' };
 const activeArtifactTab = ref<string>('');
 const sourceCache = ref<Record<string, string>>({});
 const loadingSource = ref(false);
@@ -146,6 +199,12 @@ const artifactTabs = computed<ArtifactTab[]>(() => {
   if (s.csvFiles.length > 0 || props.assignment.hasReferenceCsv) {
     tabs.push({ kind: 'csvs' });
   }
+  if (
+    effectiveStudentStdin.value.length > 0 ||
+    Boolean(resolvedExecutionOutputs.value.interactiveTranscript)
+  ) {
+    tabs.push({ kind: 'transcript' });
+  }
   return tabs;
 });
 
@@ -168,9 +227,11 @@ interface DiffSideLine {
 }
 
 const sideBySideDiff = computed(() => {
-  const s = currentStudent.value;
   const expectedRaw = props.assignment.expectedOutput ?? '';
-  const actualRaw = s?.execution?.stdout ?? '';
+  const useClean = stdoutViewMode.value === 'clean' && isPromptStrippingActive.value;
+  const actualRaw = useClean
+    ? resolvedExecutionOutputs.value.cleanStdout
+    : resolvedExecutionOutputs.value.rawStdout;
 
   const expected = normalizeText(expectedRaw, props.assignment.normalizeWhitespace);
   const actual = normalizeText(actualRaw, props.assignment.normalizeWhitespace);
@@ -306,7 +367,10 @@ watch(
       currentTab.startsWith('java:') && student.javaFiles.includes(currentTab.slice(5));
     const isValidSpecial =
       currentTab === 'screenshots' ||
-      (currentTab === 'csvs' && (student.csvFiles.length > 0 || props.assignment.hasReferenceCsv));
+      (currentTab === 'csvs' && (student.csvFiles.length > 0 || props.assignment.hasReferenceCsv)) ||
+      (currentTab === 'transcript' &&
+        (effectiveStudentStdin.value.length > 0 ||
+          Boolean(resolvedExecutionOutputs.value.interactiveTranscript)));
 
     if (!isValidJava && !isValidSpecial) {
       if (student.javaFiles.length > 0) {
@@ -826,7 +890,40 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
         <div class="flex min-h-0 flex-1 flex-col border-b border-slate-800">
           <div class="grid grid-cols-2 border-b border-slate-800 bg-slate-900/40 text-[11px] font-semibold tracking-wide text-slate-400 uppercase">
             <div class="border-r border-slate-800 px-3 py-1.5">Expected Outcome</div>
-            <div class="px-3 py-1.5">Student Actual stdout</div>
+            <div class="flex items-center justify-between gap-2 px-3 py-1">
+              <span>Student Actual stdout</span>
+              <div
+                v-if="showStdoutModeToggle"
+                class="inline-flex rounded border border-slate-700 bg-slate-950 p-0.5 text-[10px] font-medium normal-case"
+              >
+                <button
+                  type="button"
+                  data-testid="stdout-mode-clean"
+                  class="rounded px-2 py-0.5 transition-colors"
+                  :class="
+                    stdoutViewMode === 'clean'
+                      ? 'bg-amber-500 text-slate-950'
+                      : 'text-slate-400 hover:text-slate-200'
+                  "
+                  @click="stdoutViewMode = 'clean'"
+                >
+                  Clean Output
+                </button>
+                <button
+                  type="button"
+                  data-testid="stdout-mode-raw"
+                  class="rounded px-2 py-0.5 transition-colors"
+                  :class="
+                    stdoutViewMode === 'raw'
+                      ? 'bg-amber-500 text-slate-950'
+                      : 'text-slate-400 hover:text-slate-200'
+                  "
+                  @click="stdoutViewMode = 'raw'"
+                >
+                  Raw Stdout
+                </button>
+              </div>
+            </div>
           </div>
 
           <div class="grid min-h-0 flex-1 grid-cols-2 overflow-auto font-mono text-xs">
@@ -930,6 +1027,22 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
                 >
                   <FileSpreadsheet class="h-3.5 w-3.5" />
                   CSVs ({{ currentStudent.csvFiles.length }})
+                </button>
+
+                <button
+                  v-else-if="tab.kind === 'transcript'"
+                  type="button"
+                  data-testid="tab-transcript"
+                  class="inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1 text-xs transition-colors"
+                  :class="
+                    activeArtifactTab === 'transcript'
+                      ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/40'
+                      : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                  "
+                  @click="selectTab('transcript')"
+                >
+                  <Terminal class="h-3.5 w-3.5" />
+                  Interactive Input / Terminal Transcript
                 </button>
               </template>
             </div>
@@ -1035,6 +1148,50 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
                   <li v-for="csv in currentStudent.csvFiles" :key="csv">{{ csv }}</li>
                 </ul>
                 <p v-else class="text-slate-500">None submitted directly by student.</p>
+              </div>
+            </div>
+
+            <!-- Interactive Input / Terminal Transcript -->
+            <div
+              v-else-if="activeArtifactTab === 'transcript'"
+              data-testid="transcript-panel"
+              class="grid grid-cols-1 gap-4 p-4 text-xs lg:grid-cols-3"
+            >
+              <div class="rounded-lg border border-slate-800 bg-slate-900/60 p-3">
+                <h4 class="mb-2 text-[11px] font-semibold tracking-wide text-sky-300 uppercase">
+                  Fed stdin Input ({{ stdinLinesDisplay.length }} line{{ stdinLinesDisplay.length === 1 ? '' : 's' }})
+                </h4>
+                <div v-if="stdinLinesDisplay.length > 0" class="space-y-1 font-mono text-[11px]">
+                  <div
+                    v-for="(line, idx) in stdinLinesDisplay"
+                    :key="idx"
+                    class="flex items-center gap-2 rounded bg-slate-950/80 px-2 py-1"
+                  >
+                    <span class="w-5 shrink-0 text-right text-slate-600">{{ idx + 1 }}</span>
+                    <span
+                      v-if="line.trim() === ''"
+                      class="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-amber-300"
+                    >
+                      &lt;Enter&gt;
+                    </span>
+                    <span v-else class="break-all text-slate-200">{{ line }}</span>
+                  </div>
+                </div>
+                <p v-else class="text-slate-500 italic">No stdin lines configured.</p>
+              </div>
+
+              <div class="rounded-lg border border-slate-800 bg-slate-900/60 p-3 lg:col-span-2">
+                <h4 class="mb-2 text-[11px] font-semibold tracking-wide text-emerald-300 uppercase">
+                  Reconstructed Terminal Transcript
+                </h4>
+                <pre
+                  v-if="resolvedExecutionOutputs.interactiveTranscript"
+                  data-testid="transcript-output"
+                  class="max-h-72 overflow-auto rounded border border-slate-800 bg-slate-950 p-3 font-mono text-[12px] leading-relaxed whitespace-pre-wrap text-slate-200"
+                >{{ resolvedExecutionOutputs.interactiveTranscript }}</pre>
+                <p v-else class="text-slate-500 italic">
+                  No interactive transcript captured for this execution.
+                </p>
               </div>
             </div>
           </div>

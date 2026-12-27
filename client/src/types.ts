@@ -30,6 +30,7 @@ export interface AssignmentConfig {
   stdinInput: string;
   timeoutMs: number;
   normalizeWhitespace: boolean;
+  stripInteractivePrompts?: boolean;
   answerKeyText?: string;
   answerKeyFiles?: string[];
   canvasAssignmentUrl?: string;
@@ -44,6 +45,9 @@ export interface ExecutionResult {
   compileSuccess: boolean;
   compileStderr: string;
   stdout: string;
+  rawStdout?: string;
+  cleanStdout?: string;
+  interactiveTranscript?: string;
   stderr: string;
   exitCode: number | null;
   timedOut: boolean;

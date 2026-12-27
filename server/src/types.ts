@@ -30,6 +30,7 @@ export interface AssignmentConfig {
   stdinInput: string;               // Simulated Scanner(System.in) input, e.g., "1\n2\nexit\n"
   timeoutMs: number;                // Default: 5000
   normalizeWhitespace: boolean;     // Default: true (trim trailing line spaces & trailing blank lines)
+  stripInteractivePrompts?: boolean; // Default: true whenever stdinInput.trim().length > 0
   answerKeyText?: string;           // Optional TA solution / rubric text for written mode
   answerKeyFiles?: string[];        // Uploaded solution PDFs / images inside answer-key/
   canvasAssignmentUrl?: string;
@@ -44,6 +45,9 @@ export interface ExecutionResult {
   compileSuccess: boolean;
   compileStderr: string;
   stdout: string;
+  rawStdout?: string;
+  cleanStdout?: string;
+  interactiveTranscript?: string;
   stderr: string;
   exitCode: number | null;
   timedOut: boolean;

@@ -92,7 +92,14 @@ export function evaluateOutput(
 
   student.latePenaltyTier = resolveLatePenaltyTier(student, assignment.dueDate);
 
-  const actualNormalized = normalizeOutput(exec.stdout, assignment.normalizeWhitespace);
+  const effectiveStdin = student.customStdin ?? assignment.stdinInput ?? '';
+  const useCleanStdout =
+    effectiveStdin.trim().length > 0 && assignment.stripInteractivePrompts !== false;
+  const candidateStdout = useCleanStdout
+    ? (exec.cleanStdout ?? exec.stdout)
+    : (exec.rawStdout ?? exec.stdout);
+
+  const actualNormalized = normalizeOutput(candidateStdout, assignment.normalizeWhitespace);
   const expectedNormalized = normalizeOutput(
     assignment.expectedOutput,
     assignment.normalizeWhitespace
