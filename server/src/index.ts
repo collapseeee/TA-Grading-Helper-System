@@ -562,6 +562,50 @@ app.delete('/api/assignments/:id', async (req: Request, res: Response) => {
   }
 });
 
+function normalizeAssignmentNote(raw: string): string | undefined {
+  const normalized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (normalized.trim().length === 0) {
+    return undefined;
+  }
+  return normalized
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+$/g, ''))
+    .join('\n')
+    .replace(/\n+$/g, '');
+}
+
+app.patch('/api/assignments/:id/note', async (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id);
+    const body = req.body as { note?: unknown };
+    if (typeof body?.note !== 'string') {
+      res.status(400).json({ error: '"note" must be a string.' });
+      return;
+    }
+
+    const assignment = await readAssignment(id);
+    if (!assignment) {
+      res.status(404).json({ error: 'Assignment not found.' });
+      return;
+    }
+
+    const cleanedNote = normalizeAssignmentNote(body.note);
+    if (cleanedNote !== undefined) {
+      assignment.note = cleanedNote;
+    } else {
+      delete assignment.note;
+    }
+    assignment.updatedAt = new Date().toISOString();
+    await writeAssignment(assignment);
+
+    const summaries = await listAssignmentSummaries();
+    const summary = summaries.find((s) => s.id === id);
+    res.json({ assignment, summary });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
 app.patch('/api/assignments/:id', async (req: Request, res: Response) => {
   try {
     const id = String(req.params.id);
@@ -618,6 +662,14 @@ app.patch('/api/assignments/:id', async (req: Request, res: Response) => {
     }
     if (typeof body.answerKeyText === 'string') {
       assignment.answerKeyText = body.answerKeyText;
+    }
+    if (typeof body.note === 'string') {
+      const cleanedNote = normalizeAssignmentNote(body.note);
+      if (cleanedNote !== undefined) {
+        assignment.note = cleanedNote;
+      } else {
+        delete assignment.note;
+      }
     }
 
     assignment.updatedAt = new Date().toISOString();

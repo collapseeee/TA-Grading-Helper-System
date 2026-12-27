@@ -204,6 +204,19 @@ function requestDeleteSummary(item: AssignmentSummary) {
   deleteTarget.value = { id: item.id, name: item.name };
 }
 
+function handleAssignmentNoteUpdated(summary: AssignmentSummary) {
+  state.value.assignments = state.value.assignments.map((a) =>
+    a.id === summary.id ? summary : a
+  );
+  if (state.value.assignment && state.value.assignment.id === summary.id) {
+    state.value.assignment = {
+      ...state.value.assignment,
+      note: summary.note,
+      updatedAt: summary.updatedAt,
+    };
+  }
+}
+
 async function handleConfirmDelete() {
   if (!deleteTarget.value) return;
   const targetId = deleteTarget.value.id;
@@ -535,6 +548,7 @@ onMounted(loadInitialState);
       @open-assignment="openAssignmentById"
       @create-assignment="openCreateModal"
       @delete-assignment="requestDeleteSummary"
+      @note-updated="handleAssignmentNoteUpdated"
     />
 
     <template v-else-if="state.assignment">
@@ -566,6 +580,7 @@ onMounted(loadInitialState);
       @open-assignment="openAssignmentById"
       @create-assignment="openCreateModal"
       @delete-assignment="requestDeleteSummary"
+      @note-updated="handleAssignmentNoteUpdated"
     />
 
     <!-- Setup / Edit Modal -->

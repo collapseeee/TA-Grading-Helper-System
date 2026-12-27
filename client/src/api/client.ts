@@ -1,5 +1,7 @@
 import type {
   AppStatePayload,
+  AssignmentConfig,
+  AssignmentSummary,
   AssignmentType,
   CanvasAssignmentSummary,
   CanvasCourseSummary,
@@ -163,6 +165,20 @@ export function updateAssignment(
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function updateAssignmentNote(
+  assignmentId: string,
+  note: string
+): Promise<{ assignment: AssignmentConfig; summary: AssignmentSummary }> {
+  return requestJson<{ assignment: AssignmentConfig; summary: AssignmentSummary }>(
+    `/api/assignments/${encodeURIComponent(assignmentId)}/note`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ note }),
     }
   );
 }

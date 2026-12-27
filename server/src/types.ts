@@ -20,6 +20,7 @@ export interface AssignmentConfig {
   id: string;
   name: string;
   courseName?: string;
+  note?: string;
   assignmentType?: AssignmentType; // Default: 'coding'
   dueDate: string;                  // ISO date string
   maxScore: number;                 // e.g., 10
@@ -95,6 +96,7 @@ export interface AssignmentSummary {
   id: string;
   name: string;
   courseName?: string;
+  note?: string;
   dueDate: string;
   maxScore: number;
   createdAt: string;
