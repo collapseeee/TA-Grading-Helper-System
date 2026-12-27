@@ -46,6 +46,13 @@ export interface CanvasRemoteGroup {
   name?: string | null;
 }
 
+export interface CanvasRemoteSubmissionComment {
+  id?: number | string;
+  comment?: string | null;
+  author_name?: string | null;
+  created_at?: string | null;
+}
+
 export interface CanvasRemoteSubmission {
   id?: number | string;
   user_id: number | string;
@@ -61,6 +68,7 @@ export interface CanvasRemoteSubmission {
   user?: CanvasRemoteUser | null;
   group?: CanvasRemoteGroup | null;
   attachments?: CanvasRemoteAttachment[];
+  submission_comments?: CanvasRemoteSubmissionComment[];
 }
 
 export class CanvasSyncError extends Error {
@@ -237,6 +245,33 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export const CANVAS_READ_ONLY_ERROR =
+  'Canvas client is strictly read-only: only GET requests are allowed.';
+
+export function assertReadOnlyGetRequest(init: RequestInit): void {
+  if (init.method !== 'GET' || ('body' in init && init.body !== undefined && init.body !== null)) {
+    throw new CanvasSyncError(CANVAS_READ_ONLY_ERROR, 403);
+  }
+}
+
+async function canvasGet(
+  url: string,
+  options: {
+    headers: Record<string, string>;
+    timeoutMs: number;
+    fetchImpl: typeof fetch;
+  }
+): Promise<globalThis.Response> {
+  const requestInit: RequestInit = {
+    method: 'GET',
+    redirect: 'manual',
+    headers: options.headers,
+    signal: AbortSignal.timeout(options.timeoutMs),
+  };
+  assertReadOnlyGetRequest(requestInit);
+  return options.fetchImpl(url, requestInit);
+}
+
 async function fetchSameOriginJson(
   url: string,
   expectedOrigin: string,
@@ -254,14 +289,13 @@ async function fetchSameOriginJson(
 
     let res: globalThis.Response;
     try {
-      res = await fetchImpl(currentUrl, {
-        method: 'GET',
-        redirect: 'manual',
+      res = await canvasGet(currentUrl, {
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: 'application/json',
         },
-        signal: AbortSignal.timeout(15_000),
+        timeoutMs: 15_000,
+        fetchImpl,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Network error';
@@ -367,7 +401,7 @@ export async function fetchCanvasSubmissions(params: {
   let nextUrl: string | null =
     `${expectedOrigin}/api/v1/courses/${encodeURIComponent(params.courseId)}` +
     `/assignments/${encodeURIComponent(params.canvasAssignmentId)}` +
-    `/submissions?include[]=user&include[]=group&per_page=100`;
+    `/submissions?include[]=user&include[]=group&include[]=submission_comments&per_page=100`;
 
   const maxPages = 20;
   for (let page = 0; page < maxPages && nextUrl; page++) {
@@ -662,11 +696,10 @@ export async function downloadCanvasAttachmentSafe(params: {
 
     let res: globalThis.Response;
     try {
-      res = await fetchFn(currentUrl.toString(), {
-        method: 'GET',
-        redirect: 'manual',
+      res = await canvasGet(currentUrl.toString(), {
         headers,
-        signal: AbortSignal.timeout(30_000),
+        timeoutMs: 30_000,
+        fetchImpl: fetchFn,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Network error';
