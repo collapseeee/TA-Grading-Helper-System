@@ -347,6 +347,22 @@ export function saveStudentSource(
   );
 }
 
+export function renameStudentFile(
+  assignmentId: string,
+  studentId: string,
+  oldFile: string,
+  newName: string
+): Promise<{ student: StudentSubmission; oldFile: string; newFile: string }> {
+  return requestJson<{ student: StudentSubmission; oldFile: string; newFile: string }>(
+    `/api/students/${encodeURIComponent(studentId)}/files/rename`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ assignmentId, oldFile, newName }),
+    }
+  );
+}
+
 export function rerunStudent(
   assignmentId: string,
   studentId: string,

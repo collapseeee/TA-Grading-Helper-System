@@ -7,6 +7,7 @@ import GradingWorkspace from '../GradingWorkspace.vue';
 const mockApi = vi.hoisted(() => ({
   fetchStudentSource: vi.fn(),
   saveStudentSource: vi.fn(),
+  renameStudentFile: vi.fn(),
   updateStudentGrade: vi.fn(),
   rerunStudent: vi.fn(),
   markStudentFixing: vi.fn(),
@@ -730,5 +731,75 @@ describe('GradingWorkspace per-student display and save isolation', () => {
         finalLine,
       ].join('\n')
     );
+  });
+
+  it('supports inline .java file rename with Escape cancel, error display, and success refresh', async () => {
+    const initialStudent = makeStudent({
+      studentId: '692115055',
+      studentName: 'Rename Student',
+      status: 'COMPILE_ERROR',
+      score: null,
+      javaFiles: ['Tutorial3(1).java'],
+      imageFiles: [],
+    });
+    const renamedStudent = makeStudent({
+      ...initialStudent,
+      status: 'CORRECT',
+      score: 10,
+      javaFiles: ['Tutorial3.java'],
+      selectedMainClass: 'Tutorial3',
+      detectedMainClasses: ['Tutorial3'],
+    });
+
+    mockApi.fetchStudentSource.mockResolvedValue({
+      file: 'Tutorial3(1).java',
+      content: 'public class Tutorial3 {}',
+    });
+    mockApi.renameStudentFile
+      .mockRejectedValueOnce(new Error('Invalid filename: path separators and ".." are not allowed.'))
+      .mockResolvedValueOnce({
+        student: renamedStudent,
+        oldFile: 'Tutorial3(1).java',
+        newFile: 'Tutorial3.java',
+      });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: ASSIGNMENT,
+        students: [initialStudent],
+        selectedStudentId: '692115055',
+      },
+    });
+    await flushPromises();
+
+    // Open inline rename and cancel with Escape
+    await wrapper.get('[data-testid="rename-file-btn"]').trigger('click');
+    const cancelInput = wrapper.get('[data-testid="rename-file-input"]');
+    expect((cancelInput.element as HTMLInputElement).value).toBe('Tutorial3(1).java');
+    await cancelInput.trigger('keydown', { key: 'Escape' });
+    expect(wrapper.find('[data-testid="rename-file-input"]').exists()).toBe(false);
+
+    // Invalid rename shows inline error banner
+    await wrapper.get('[data-testid="rename-file-btn"]').trigger('click');
+    await wrapper.get('[data-testid="rename-file-input"]').setValue('../hack.java');
+    await wrapper.get('[data-testid="rename-file-confirm"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-testid="rename-error"]').text()).toContain('Invalid filename');
+
+    // Valid rename calls API, emits updated student, and updates tab label
+    await wrapper.get('[data-testid="rename-file-input"]').setValue('Tutorial3');
+    await wrapper.get('[data-testid="rename-file-confirm"]').trigger('click');
+    await flushPromises();
+
+    expect(mockApi.renameStudentFile).toHaveBeenLastCalledWith(
+      ASSIGNMENT.id,
+      '692115055',
+      'Tutorial3(1).java',
+      'Tutorial3'
+    );
+    const emitted = wrapper.emitted('student-updated');
+    expect(emitted).toBeTruthy();
+    expect((emitted![0][0] as StudentSubmission).javaFiles).toEqual(['Tutorial3.java']);
+    expect(wrapper.find('[data-testid="rename-file-input"]').exists()).toBe(false);
   });
 });

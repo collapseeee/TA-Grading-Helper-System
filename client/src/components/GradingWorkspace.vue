@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { diffLines } from 'diff';
 import Prism from 'prismjs';
 import 'prismjs/components/prism-java';
@@ -28,6 +28,7 @@ import {
   fetchStudentSource,
   getStudentFileUrl,
   markStudentFixing,
+  renameStudentFile,
   rerunStudent,
   saveStudentSource,
   updateStudentGrade,
@@ -156,6 +157,11 @@ const editingSource = ref(false);
 const draftSource = ref('');
 const savingSource = ref(false);
 const zoomedImageUrl = ref<string | null>(null);
+const renamingFile = ref<string | null>(null);
+const renameDraft = ref('');
+const renamingInProgress = ref(false);
+const renameError = ref('');
+const renameInputRef = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
 let sourceLoadToken = 0;
 let lastLoadedStudentId: string | null = null;
 
@@ -345,6 +351,8 @@ watch(
       loadingSource.value = false;
       gradeFeedback.value = '';
       editingSource.value = false;
+      renamingFile.value = null;
+      renameError.value = '';
       sourceCache.value = {};
 
       if (!isWrittenAssignment.value && student.javaFiles.length > 0) {
@@ -425,11 +433,78 @@ async function loadJavaFile(studentId: string, relPath: string) {
 
 async function selectTab(tabId: string) {
   editingSource.value = false;
+  renameError.value = '';
   activeArtifactTab.value = tabId;
   if (tabId.startsWith('java:') && currentStudent.value) {
     const relPath = tabId.slice(5);
     await loadJavaFile(currentStudent.value.studentId, relPath);
     draftSource.value = sourceCache.value[relPath] ?? '';
+  }
+}
+
+function getBaseFileName(relPath: string): string {
+  const parts = relPath.replace(/\\/g, '/').split('/');
+  return parts[parts.length - 1] || relPath;
+}
+
+async function startRenameFile(relPath: string) {
+  const baseName = getBaseFileName(relPath);
+  renamingFile.value = relPath;
+  renameDraft.value = baseName;
+  renameError.value = '';
+  await nextTick();
+  const input = Array.isArray(renameInputRef.value)
+    ? renameInputRef.value[0]
+    : renameInputRef.value;
+  if (input) {
+    input.focus();
+    const dotIdx = baseName.toLowerCase().lastIndexOf('.java');
+    input.setSelectionRange(0, dotIdx > 0 ? dotIdx : baseName.length);
+  }
+}
+
+function cancelRenameFile() {
+  renamingFile.value = null;
+  renameDraft.value = '';
+  renameError.value = '';
+}
+
+async function confirmRenameFile() {
+  const student = currentStudent.value;
+  const oldFile = renamingFile.value;
+  if (!student || !oldFile || renamingInProgress.value) return;
+  const newName = renameDraft.value.trim();
+  if (!newName) {
+    renameError.value = 'New filename cannot be empty.';
+    return;
+  }
+
+  renamingInProgress.value = true;
+  renameError.value = '';
+  try {
+    const { student: updated, newFile } = await renameStudentFile(
+      props.assignment.id,
+      student.studentId,
+      oldFile,
+      newName
+    );
+    const nextCache = { ...sourceCache.value };
+    if (oldFile in nextCache && oldFile !== newFile) {
+      nextCache[newFile] = nextCache[oldFile];
+      delete nextCache[oldFile];
+      sourceCache.value = nextCache;
+    }
+    if (activeArtifactTab.value === `java:${oldFile}`) {
+      activeArtifactTab.value = `java:${newFile}`;
+    }
+    renamingFile.value = null;
+    renameDraft.value = '';
+    emit('student-updated', updated);
+    gradeFeedback.value = `Renamed to ${newFile} & re-evaluated (${updated.status}).`;
+  } catch (err) {
+    renameError.value = (err as Error).message;
+  } finally {
+    renamingInProgress.value = false;
   }
 }
 
@@ -984,20 +1059,73 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
           <div class="flex items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/40 px-3 py-1.5">
             <div class="flex items-center gap-1 overflow-x-auto">
               <template v-for="tab in artifactTabs" :key="tab.kind === 'java' ? 'java:' + tab.path : tab.kind">
-                <button
-                  v-if="tab.kind === 'java'"
-                  type="button"
-                  class="inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1 font-mono text-xs transition-colors"
+                <div
+                  v-if="tab.kind === 'java' && renamingFile === tab.path"
+                  class="inline-flex shrink-0 items-center gap-1 rounded-md bg-slate-800 px-1.5 py-0.5 ring-1 ring-amber-500/60"
+                >
+                  <Code2 class="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                  <input
+                    ref="renameInputRef"
+                    v-model="renameDraft"
+                    data-testid="rename-file-input"
+                    type="text"
+                    class="w-40 bg-slate-950 px-1.5 py-0.5 font-mono text-xs text-slate-100 focus:outline-none"
+                    :disabled="renamingInProgress"
+                    @keydown.enter.prevent="confirmRenameFile"
+                    @keydown.esc.prevent="cancelRenameFile"
+                  />
+                  <button
+                    type="button"
+                    data-testid="rename-file-confirm"
+                    class="rounded p-0.5 text-emerald-400 hover:bg-emerald-500/20 disabled:opacity-50"
+                    title="Confirm rename"
+                    :disabled="renamingInProgress"
+                    @click="confirmRenameFile"
+                  >
+                    <Loader2 v-if="renamingInProgress" class="h-3.5 w-3.5 animate-spin" />
+                    <Check v-else class="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="rename-file-cancel"
+                    class="rounded p-0.5 text-slate-400 hover:bg-slate-700 hover:text-slate-100 disabled:opacity-50"
+                    title="Cancel rename"
+                    :disabled="renamingInProgress"
+                    @click="cancelRenameFile"
+                  >
+                    <X class="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <div
+                  v-else-if="tab.kind === 'java'"
+                  class="inline-flex shrink-0 items-center gap-0.5 rounded-md transition-colors"
                   :class="
                     activeArtifactTab === 'java:' + tab.path
                       ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/40'
                       : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
                   "
-                  @click="selectTab('java:' + tab.path)"
                 >
-                  <Code2 class="h-3.5 w-3.5" />
-                  {{ tab.path }}
-                </button>
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1.5 py-1 pl-2.5 pr-1 font-mono text-xs"
+                    title="Double-click to rename file"
+                    @click="selectTab('java:' + tab.path)"
+                    @dblclick.stop="startRenameFile(tab.path)"
+                  >
+                    <Code2 class="h-3.5 w-3.5" />
+                    {{ tab.path }}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="rename-file-btn"
+                    class="mr-1 rounded p-0.5 opacity-60 hover:bg-slate-700/60 hover:opacity-100"
+                    title="Rename file"
+                    @click.stop="startRenameFile(tab.path)"
+                  >
+                    <Pencil class="h-3 w-3" />
+                  </button>
+                </div>
 
                 <button
                   v-else-if="tab.kind === 'screenshots'"
@@ -1071,6 +1199,21 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
                 {{ editingSource ? 'Cancel Edit' : 'Edit & Re-run' }}
               </button>
             </div>
+          </div>
+
+          <div
+            v-if="renameError"
+            data-testid="rename-error"
+            class="flex items-center justify-between gap-2 border-b border-rose-500/40 bg-rose-950/40 px-3 py-1.5 text-xs text-rose-300"
+          >
+            <span>{{ renameError }}</span>
+            <button
+              type="button"
+              class="rounded p-0.5 text-rose-300 hover:bg-rose-500/20"
+              @click="renameError = ''"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
           </div>
 
           <div class="min-h-0 flex-1 overflow-auto">

@@ -1,19 +1,23 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import {
   AlertTriangle,
   ArrowRight,
   Calendar,
+  Check,
   CheckCircle2,
   Clock,
   FileCode2,
   Loader2,
+  Pencil,
   Play,
   Upload,
+  X,
 } from 'lucide-vue-next';
 import {
   fetchStudentSource,
   markStudentFixing,
+  renameStudentFile,
   resubmitStudent,
   saveStudentSource,
 } from '../api/client';
@@ -46,6 +50,10 @@ const markingFixing = ref(false);
 const uploadingResubmit = ref(false);
 const actionError = ref('');
 const actionMessage = ref('');
+const renamingFile = ref<string | null>(null);
+const renameDraft = ref('');
+const renamingInProgress = ref(false);
+const renameInputRef = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
 let sourceLoadToken = 0;
 
 const showFixingForm = ref(false);
@@ -76,6 +84,7 @@ watch(
     actionError.value = '';
     actionMessage.value = '';
     showFixingForm.value = false;
+    renamingFile.value = null;
     fixingDeadline.value =
       student?.resubmissionDeadline ?? getTodayBeforeMidnightIso();
     if (!student) {
@@ -129,6 +138,66 @@ async function onSelectFile(file: string) {
   selectedFile.value = file;
   if (currentStudent.value) {
     await loadSource(currentStudent.value.studentId, file);
+  }
+}
+
+function getBaseFileName(relPath: string): string {
+  const parts = relPath.replace(/\\/g, '/').split('/');
+  return parts[parts.length - 1] || relPath;
+}
+
+async function startRenameFile(file: string) {
+  const baseName = getBaseFileName(file);
+  renamingFile.value = file;
+  renameDraft.value = baseName;
+  actionError.value = '';
+  await nextTick();
+  const input = Array.isArray(renameInputRef.value)
+    ? renameInputRef.value[0]
+    : renameInputRef.value;
+  if (input) {
+    input.focus();
+    const dotIdx = baseName.toLowerCase().lastIndexOf('.java');
+    input.setSelectionRange(0, dotIdx > 0 ? dotIdx : baseName.length);
+  }
+}
+
+function cancelRenameFile() {
+  renamingFile.value = null;
+  renameDraft.value = '';
+}
+
+async function confirmRenameFile() {
+  const student = currentStudent.value;
+  const oldFile = renamingFile.value;
+  if (!student || !oldFile || renamingInProgress.value) return;
+  const newName = renameDraft.value.trim();
+  if (!newName) {
+    actionError.value = 'New filename cannot be empty.';
+    return;
+  }
+
+  renamingInProgress.value = true;
+  actionError.value = '';
+  actionMessage.value = '';
+  try {
+    const { student: updated, newFile } = await renameStudentFile(
+      props.assignmentId,
+      student.studentId,
+      oldFile,
+      newName
+    );
+    if (selectedFile.value === oldFile) {
+      selectedFile.value = newFile;
+    }
+    renamingFile.value = null;
+    renameDraft.value = '';
+    emit('student-updated', updated);
+    actionMessage.value = `Renamed to ${newFile} & re-evaluated: status is now ${updated.status}.`;
+  } catch (err) {
+    actionError.value = (err as Error).message;
+  } finally {
+    renamingInProgress.value = false;
   }
 }
 
@@ -458,20 +527,73 @@ async function handleResubmitFiles(event: Event) {
         <section class="flex min-h-0 flex-col">
           <div class="flex items-center gap-1.5 overflow-x-auto border-b border-slate-800 bg-slate-900/40 px-3 py-2">
             <FileCode2 class="mr-1 h-4 w-4 shrink-0 text-amber-400" />
-            <button
-              v-for="file in currentStudent.javaFiles"
-              :key="file"
-              type="button"
-              class="shrink-0 rounded-md px-2.5 py-1 font-mono text-xs transition-colors"
-              :class="
-                selectedFile === file
-                  ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/40'
-                  : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
-              "
-              @click="onSelectFile(file)"
-            >
-              {{ file }}
-            </button>
+            <template v-for="file in currentStudent.javaFiles" :key="file">
+              <div
+                v-if="renamingFile === file"
+                class="inline-flex shrink-0 items-center gap-1 rounded-md bg-slate-800 px-1.5 py-0.5 ring-1 ring-amber-500/60"
+              >
+                <input
+                  ref="renameInputRef"
+                  v-model="renameDraft"
+                  data-testid="triage-rename-input"
+                  type="text"
+                  class="w-40 bg-slate-950 px-1.5 py-0.5 font-mono text-xs text-slate-100 focus:outline-none"
+                  :disabled="renamingInProgress"
+                  @keydown.enter.prevent="confirmRenameFile"
+                  @keydown.esc.prevent="cancelRenameFile"
+                />
+                <button
+                  type="button"
+                  data-testid="triage-rename-confirm"
+                  class="rounded p-0.5 text-emerald-400 hover:bg-emerald-500/20 disabled:opacity-50"
+                  title="Confirm rename"
+                  :disabled="renamingInProgress"
+                  @click="confirmRenameFile"
+                >
+                  <Loader2 v-if="renamingInProgress" class="h-3.5 w-3.5 animate-spin" />
+                  <Check v-else class="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  data-testid="triage-rename-cancel"
+                  class="rounded p-0.5 text-slate-400 hover:bg-slate-700 hover:text-slate-100 disabled:opacity-50"
+                  title="Cancel rename"
+                  :disabled="renamingInProgress"
+                  @click="cancelRenameFile"
+                >
+                  <X class="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              <div
+                v-else
+                class="inline-flex shrink-0 items-center gap-0.5 rounded-md transition-colors"
+                :class="
+                  selectedFile === file
+                    ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/40'
+                    : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                "
+              >
+                <button
+                  type="button"
+                  class="py-1 pl-2.5 pr-1 font-mono text-xs"
+                  title="Double-click to rename file"
+                  @click="onSelectFile(file)"
+                  @dblclick.stop="startRenameFile(file)"
+                >
+                  {{ file }}
+                </button>
+                <button
+                  type="button"
+                  data-testid="triage-rename-btn"
+                  class="mr-1 rounded p-0.5 opacity-60 hover:bg-slate-700/60 hover:opacity-100"
+                  title="Rename file"
+                  @click.stop="startRenameFile(file)"
+                >
+                  <Pencil class="h-3 w-3" />
+                </button>
+              </div>
+            </template>
           </div>
 
           <div class="relative flex-1 overflow-hidden">

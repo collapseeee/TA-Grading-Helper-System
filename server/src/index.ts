@@ -42,6 +42,7 @@ import {
   getCanvasTokenStatus,
   getReferenceCsvPath,
   getStudentRawDir,
+  getStudentSandboxDir,
   listAssignmentSummaries,
   loadAndEnforceGrades,
   mutateGrades,
@@ -1190,6 +1191,151 @@ app.get('/api/students/:id/source', async (req: Request, res: Response) => {
       res.status(404).json({ error: 'Source file not found.' });
       return;
     }
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
+app.patch('/api/students/:id/files/rename', async (req: Request, res: Response) => {
+  try {
+    const assignmentId = await resolveTargetAssignmentId(req);
+    if (!assignmentId) {
+      res.status(404).json({ error: 'No active assignment.' });
+      return;
+    }
+
+    const studentId = String(req.params.id);
+    const body = req.body as { oldFile?: unknown; newName?: unknown };
+    if (typeof body.oldFile !== 'string' || !body.oldFile.trim()) {
+      res.status(400).json({ error: '"oldFile" is required.' });
+      return;
+    }
+    if (typeof body.newName !== 'string' || !body.newName.trim()) {
+      res.status(400).json({ error: 'New filename cannot be empty.' });
+      return;
+    }
+
+    const rawNewName = body.newName.trim();
+    if (
+      rawNewName.includes('\0') ||
+      rawNewName.includes('..') ||
+      rawNewName.includes('/') ||
+      rawNewName.includes('\\')
+    ) {
+      res.status(400).json({
+        error: 'Invalid filename: path separators and ".." are not allowed.',
+      });
+      return;
+    }
+
+    const finalBaseName = rawNewName.toLowerCase().endsWith('.java')
+      ? rawNewName
+      : `${rawNewName}.java`;
+    const stem = finalBaseName.slice(0, -'.java'.length);
+    if (
+      !stem ||
+      stem === '.' ||
+      stem === '..' ||
+      /[\x00-\x1f<>:"|?*]/.test(stem) ||
+      /^[.\s]|[.\s]$/.test(stem)
+    ) {
+      res.status(400).json({
+        error: 'Invalid .java filename. Avoid special characters or leading/trailing spaces/dots.',
+      });
+      return;
+    }
+
+    const oldRelPath = body.oldFile.replace(/\\/g, '/').replace(/^\/+/, '');
+    const dirName = path.posix.dirname(oldRelPath);
+    const newRelPath = dirName === '.' ? finalBaseName : `${dirName}/${finalBaseName}`;
+
+    const rawDir = getStudentRawDir(assignmentId, studentId);
+    const oldFullPath = resolveSafeChildPath(rawDir, oldRelPath);
+    const newFullPath = resolveSafeChildPath(rawDir, newRelPath);
+    if (!oldFullPath || !newFullPath) {
+      res.status(400).json({ error: 'Invalid file path.' });
+      return;
+    }
+
+    const assignment = await readAssignment(assignmentId);
+    if (!assignment) {
+      res.status(404).json({ error: 'Student or assignment not found.' });
+      return;
+    }
+
+    type RenameOutcome =
+      | { errorStatus: number; error: string }
+      | { student: StudentSubmission; oldFile: string; newFile: string };
+
+    const outcome = await mutateGrades<RenameOutcome>(assignmentId, async (grades) => {
+      const student = grades[studentId];
+      if (!student) {
+        return {
+          result: { errorStatus: 404, error: 'Student or assignment not found.' },
+          save: false,
+        };
+      }
+
+      const fileIndex = student.javaFiles.findIndex(
+        (f) => f.replace(/\\/g, '/') === oldRelPath
+      );
+      if (fileIndex === -1) {
+        return {
+          result: { errorStatus: 404, error: 'Source file not found in student submission.' },
+          save: false,
+        };
+      }
+
+      try {
+        await fs.access(oldFullPath);
+      } catch {
+        return {
+          result: { errorStatus: 404, error: 'Source file not found on disk.' },
+          save: false,
+        };
+      }
+
+      if (oldRelPath !== newRelPath) {
+        if (oldRelPath.toLowerCase() !== newRelPath.toLowerCase()) {
+          try {
+            await fs.access(newFullPath);
+            return {
+              result: {
+                errorStatus: 409,
+                error: `A file named "${finalBaseName}" already exists in this folder.`,
+              },
+              save: false,
+            };
+          } catch {
+            // Safe to rename
+          }
+          await fs.rename(oldFullPath, newFullPath);
+        } else {
+          const tmpPath = path.join(
+            path.dirname(oldFullPath),
+            `__rename_tmp_${Date.now()}_${Math.random().toString(36).slice(2)}.java`
+          );
+          await fs.rename(oldFullPath, tmpPath);
+          await fs.rename(tmpPath, newFullPath);
+        }
+
+        student.javaFiles = student.javaFiles.map((f, idx) =>
+          idx === fileIndex ? newRelPath : f
+        );
+      }
+
+      const sandboxDir = getStudentSandboxDir(assignmentId, studentId);
+      await fs.rm(sandboxDir, { recursive: true, force: true });
+
+      await compileAndEvaluateStudent(assignmentId, student, assignment);
+      return { result: { student, oldFile: oldRelPath, newFile: newRelPath } };
+    });
+
+    if ('error' in outcome) {
+      res.status(outcome.errorStatus).json({ error: outcome.error });
+      return;
+    }
+    res.json(outcome);
+  } catch (err) {
     res.status(500).json({ error: (err as Error).message });
   }
 });
