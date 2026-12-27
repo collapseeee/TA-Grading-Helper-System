@@ -27,7 +27,11 @@ import {
   ingestCanvasSubmissionZip,
   ingestStudentResubmission,
 } from './ingestor.js';
-import { compileAndEvaluateAll, compileAndEvaluateStudent } from './runner.js';
+import {
+  compileAndEvaluateAll,
+  compileAndEvaluateStudent,
+  separatePromptsFromOutput,
+} from './runner.js';
 import {
   deleteAssignmentData,
   deleteCanvasCredentials,
@@ -314,11 +318,30 @@ async function buildAppState(
 
   const assignment = await readAssignment(targetId);
   const grades = await loadAndEnforceGrades(targetId);
+  const students = sortStudents(grades);
+
+  if (assignment && assignment.assignmentType !== 'written') {
+    for (const student of students) {
+      const exec = student.execution;
+      if (!exec || !exec.compileSuccess || exec.cleanStdout !== undefined) {
+        continue;
+      }
+      const effectiveStdin = student.customStdin ?? assignment.stdinInput ?? '';
+      if (effectiveStdin.trim().length === 0) {
+        continue;
+      }
+      const separated = separatePromptsFromOutput(exec.stdout, effectiveStdin);
+      exec.rawStdout = separated.rawStdout;
+      exec.cleanStdout = separated.cleanStdout;
+      exec.interactiveTranscript = separated.interactiveTranscript;
+    }
+  }
+
   return {
     assignments,
     activeAssignmentId: targetId,
     assignment,
-    students: sortStudents(grades),
+    students,
     unparsedFiles,
     canvasTokenStatus,
     ...(canvasSyncWarning ? { canvasSyncWarning } : {}),
@@ -588,6 +611,9 @@ app.patch('/api/assignments/:id', async (req: Request, res: Response) => {
     if (typeof body.normalizeWhitespace === 'boolean') {
       assignment.normalizeWhitespace = body.normalizeWhitespace;
     }
+    if (typeof body.stripInteractivePrompts === 'boolean') {
+      assignment.stripInteractivePrompts = body.stripInteractivePrompts;
+    }
     if (typeof body.answerKeyText === 'string') {
       assignment.answerKeyText = body.answerKeyText;
     }
@@ -827,6 +853,13 @@ app.post(
       }
 
       const assignmentType = parseAssignmentType(req.body.assignmentType);
+      const effectiveStdinInput =
+        assignmentType === 'written' ? '' : String(req.body.stdinInput ?? '');
+      const stripInteractivePrompts =
+        req.body.stripInteractivePrompts === undefined
+          ? effectiveStdinInput.trim().length > 0
+          : req.body.stripInteractivePrompts === true ||
+            req.body.stripInteractivePrompts === 'true';
       const answerKeyFiles = await saveAnswerKeyFiles(id, uploadedAnswerKeyFiles);
       const answerKeyText =
         typeof req.body.answerKeyText === 'string' ? req.body.answerKeyText : '';
@@ -843,9 +876,10 @@ app.post(
         authoritativeCsvName: assignmentType === 'written' ? '' : authoritativeCsvName,
         hasReferenceCsv: assignmentType === 'written' ? false : hasReferenceCsv,
         cliArgs: assignmentType === 'written' ? [] : parseCliArgs(req.body.cliArgs),
-        stdinInput: assignmentType === 'written' ? '' : String(req.body.stdinInput ?? ''),
+        stdinInput: effectiveStdinInput,
         timeoutMs: Number.isFinite(timeoutMs) && timeoutMs >= 100 ? timeoutMs : 5000,
         normalizeWhitespace,
+        stripInteractivePrompts,
         ...(answerKeyText.trim() ? { answerKeyText } : {}),
         ...(answerKeyFiles.length > 0 ? { answerKeyFiles } : {}),
         createdAt: now,
@@ -1060,6 +1094,14 @@ app.post(
         }
       }
 
+      const effectiveStdinInput =
+        assignmentType === 'written' ? '' : String(req.body.stdinInput ?? '');
+      const stripInteractivePrompts =
+        req.body.stripInteractivePrompts === undefined
+          ? effectiveStdinInput.trim().length > 0
+          : req.body.stripInteractivePrompts === true ||
+            req.body.stripInteractivePrompts === 'true';
+
       const assignment: AssignmentConfig = {
         id,
         name,
@@ -1071,9 +1113,10 @@ app.post(
         authoritativeCsvName,
         hasReferenceCsv,
         cliArgs: assignmentType === 'written' ? [] : parseCliArgs(req.body.cliArgs),
-        stdinInput: assignmentType === 'written' ? '' : String(req.body.stdinInput ?? ''),
+        stdinInput: effectiveStdinInput,
         timeoutMs: Number.isFinite(timeoutMs) && timeoutMs >= 100 ? timeoutMs : 5000,
         normalizeWhitespace,
+        stripInteractivePrompts,
         ...(answerKeyText.trim() ? { answerKeyText } : {}),
         ...(answerKeyFiles.length > 0 ? { answerKeyFiles } : {}),
         canvasAssignmentUrl: parsedUrl.normalizedUrl,

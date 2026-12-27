@@ -602,4 +602,133 @@ describe('GradingWorkspace per-student display and save isolation', () => {
     await flushPromises();
     expect(wrapper.find('[data-testid="written-missing-state"]').exists()).toBe(true);
   });
+
+  it('defaults to Clean Output diff, toggles to Raw Stdout, and shows Interactive Input / Terminal Transcript tab', async () => {
+    const prompt = '$> Enter the numbers: ';
+    const finalLine = '$> Sorted array is: [25, 12, 4, 4, 2, 0, -3, -7, -10]';
+    const rawStdout = `${prompt.repeat(3)}${finalLine}`;
+    const transcript = [
+      '$> Enter the numbers: 4',
+      '$> Enter the numbers: -3',
+      '$> Enter the numbers: <Enter>',
+      finalLine,
+    ].join('\n');
+
+    const interactiveAssignment: AssignmentConfig = {
+      ...ASSIGNMENT,
+      stdinInput: '4\n-3\n\n',
+      expectedOutput: finalLine,
+      stripInteractivePrompts: true,
+    };
+
+    const student = makeStudent({
+      studentId: '692115099',
+      studentName: 'Interactive Student',
+      status: 'CORRECT',
+      score: 10,
+      javaFiles: ['Main.java'],
+      imageFiles: [],
+      execution: {
+        compileSuccess: true,
+        compileStderr: '',
+        stdout: rawStdout,
+        rawStdout,
+        cleanStdout: finalLine,
+        interactiveTranscript: transcript,
+        stderr: '',
+        exitCode: 0,
+        timedOut: false,
+        durationMs: 42,
+        executedAt: '2026-12-27T00:00:00.000Z',
+      },
+    });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: interactiveAssignment,
+        students: [student],
+        selectedStudentId: '692115099',
+      },
+    });
+    await flushPromises();
+
+    // Default Clean Output mode hides repeated prompt prefix from diff
+    expect(wrapper.find('[data-testid="stdout-mode-clean"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="stdout-mode-raw"]').exists()).toBe(true);
+    expect(wrapper.text()).not.toContain('$> Enter the numbers: $> Enter the numbers: ');
+    expect(wrapper.text()).toContain(finalLine);
+
+    // Toggle to Raw Stdout shows mashed prompt text
+    await wrapper.get('[data-testid="stdout-mode-raw"]').trigger('click');
+    expect(wrapper.text()).toContain('$> Enter the numbers: $> Enter the numbers: ');
+
+    // Open Interactive Input / Terminal Transcript tab
+    await wrapper.get('[data-testid="tab-transcript"]').trigger('click');
+    const panel = wrapper.get('[data-testid="transcript-panel"]');
+    expect(panel.text()).toContain('Fed stdin Input (3 lines)');
+    expect(panel.text()).toContain('<Enter>');
+    expect(wrapper.get('[data-testid="transcript-output"]').text()).toBe(transcript);
+  });
+
+  it('separates legacy execution records lacking cleanStdout immediately via client fallback', async () => {
+    const prompt = '$> Enter the numbers: ';
+    const finalLine = '$> Sorted array is: [25, 12, 4, 4, 2, 0, -3, -7, -10]';
+    const rawStdout = `${prompt.repeat(4)}${finalLine}\r\n`;
+
+    const legacyAssignment: AssignmentConfig = {
+      ...ASSIGNMENT,
+      stdinInput: '4\n-3\n25\n ',
+      expectedOutput: finalLine,
+      stripInteractivePrompts: undefined,
+    };
+
+    const legacyStudent = makeStudent({
+      studentId: '692115031',
+      studentName: 'Legacy Student',
+      status: 'PENDING',
+      score: null,
+      javaFiles: ['Tutorial3.java'],
+      imageFiles: [],
+      execution: {
+        compileSuccess: true,
+        compileStderr: '',
+        stdout: rawStdout,
+        stderr: '',
+        exitCode: 0,
+        timedOut: false,
+        durationMs: 173,
+        executedAt: '2026-12-27T12:21:10.700Z',
+      },
+    });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: legacyAssignment,
+        students: [legacyStudent],
+        selectedStudentId: '692115031',
+      },
+    });
+    await flushPromises();
+
+    // Default Clean Output strips repeated prompts even on legacy execution objects
+    expect(wrapper.text()).not.toContain('$> Enter the numbers: $> Enter the numbers: ');
+    expect(wrapper.text()).toContain(finalLine);
+
+    // Switching to Raw Stdout shows the original mashed output
+    await wrapper.get('[data-testid="stdout-mode-raw"]').trigger('click');
+    expect(wrapper.text()).toContain('$> Enter the numbers: $> Enter the numbers: ');
+
+    // Transcript tab displays <Enter> for whitespace-only trailing stdin line and reconstructed transcript
+    await wrapper.get('[data-testid="tab-transcript"]').trigger('click');
+    expect(wrapper.get('[data-testid="transcript-panel"]').text()).toContain('<Enter>');
+    expect(wrapper.get('[data-testid="transcript-output"]').text()).toBe(
+      [
+        '$> Enter the numbers: 4',
+        '$> Enter the numbers: -3',
+        '$> Enter the numbers: 25',
+        '$> Enter the numbers: <Enter>',
+        finalLine,
+      ].join('\n')
+    );
+  });
 });

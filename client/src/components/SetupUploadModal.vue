@@ -56,6 +56,8 @@ const cliArgs = ref('');
 const stdinInput = ref('');
 const timeoutMs = ref(5000);
 const normalizeWhitespace = ref(true);
+const stripInteractivePrompts = ref(false);
+let stripPromptsManuallyToggled = false;
 const canvasAssignmentUrl = ref('');
 const answerKeyText = ref('');
 const answerKeyPendingFiles = ref<File[]>([]);
@@ -125,6 +127,9 @@ watch(
       stdinInput.value = existing.stdinInput;
       timeoutMs.value = existing.timeoutMs;
       normalizeWhitespace.value = existing.normalizeWhitespace;
+      stripInteractivePrompts.value =
+        existing.stripInteractivePrompts ?? existing.stdinInput.trim().length > 0;
+      stripPromptsManuallyToggled = existing.stripInteractivePrompts !== undefined;
       answerKeyText.value = existing.answerKeyText ?? '';
       existingAnswerKeyFiles.value = [...(existing.answerKeyFiles ?? [])];
       answerKeyPendingFiles.value = [];
@@ -143,6 +148,8 @@ watch(
       stdinInput.value = '';
       timeoutMs.value = 5000;
       normalizeWhitespace.value = true;
+      stripInteractivePrompts.value = false;
+      stripPromptsManuallyToggled = false;
       answerKeyText.value = '';
       existingAnswerKeyFiles.value = [];
       answerKeyPendingFiles.value = [];
@@ -162,6 +169,12 @@ watch(
   },
   { immediate: true }
 );
+
+watch(stdinInput, (val) => {
+  if (!stripPromptsManuallyToggled) {
+    stripInteractivePrompts.value = val.trim().length > 0;
+  }
+});
 
 function onZipSelected(event: Event) {
   const input = event.target as HTMLInputElement;
@@ -349,6 +362,7 @@ async function handleSubmit() {
           stdinInput: stdinInput.value,
           timeoutMs: Number(timeoutMs.value),
           normalizeWhitespace: normalizeWhitespace.value,
+          stripInteractivePrompts: stripInteractivePrompts.value,
           answerKeyText: assignmentType.value === 'written' ? answerKeyText.value : undefined,
           answerKeyFiles: assignmentType.value === 'written' ? answerKeyPendingFiles.value : undefined,
           canvasAssignmentUrl: canvasAssignmentUrl.value.trim(),
@@ -382,6 +396,7 @@ async function handleSubmit() {
         stdinInput: stdinInput.value,
         timeoutMs: Number(timeoutMs.value),
         normalizeWhitespace: normalizeWhitespace.value,
+        stripInteractivePrompts: stripInteractivePrompts.value,
         answerKeyText: assignmentType.value === 'written' ? answerKeyText.value : undefined,
         answerKeyFiles: assignmentType.value === 'written' ? answerKeyPendingFiles.value : undefined,
         canvasAssignmentUrl: canvasAssignmentUrl.value.trim() || undefined,
@@ -403,6 +418,7 @@ async function handleSubmit() {
         stdinInput: stdinInput.value,
         timeoutMs: Number(timeoutMs.value),
         normalizeWhitespace: normalizeWhitespace.value,
+        stripInteractivePrompts: stripInteractivePrompts.value,
         ...(assignmentType.value === 'written' ? { answerKeyText: answerKeyText.value } : {}),
         rerunAll: rerunAllOnSave.value,
       });
@@ -848,6 +864,17 @@ async function handleSubmit() {
                   class="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-amber-500"
                 />
                 Normalize trailing spaces &amp; trailing blank lines when comparing output
+              </label>
+
+              <label class="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+                <input
+                  v-model="stripInteractivePrompts"
+                  data-testid="strip-interactive-prompts-checkbox"
+                  type="checkbox"
+                  class="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-amber-500"
+                  @change="stripPromptsManuallyToggled = true"
+                />
+                Separate interactive stdin prompts from final output before comparing
               </label>
 
               <label
