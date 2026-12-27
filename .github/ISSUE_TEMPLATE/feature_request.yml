@@ -1,0 +1,58 @@
+name: Feature Request
+description: Suggest a new capability or workflow improvement for TA-GHS
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area / Module
+      description: Which part of TA-GHS does this feature relate to?
+      options:
+        - "Mango Canvas Integration (Read-Only API)"
+        - "Coding Mode (Java Runner / Diff / Auto-Grader)"
+        - "Written / Handwriting Mode & Answer Key"
+        - "Grading Workflow & Late Penalty Rules"
+        - "Assignment List, Search & Course Filtering"
+        - "UI / UX & Keyboard Shortcuts"
+        - "Other"
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Workflow Pain Point
+      description: What problem does this solve, or what TA grading task feels slow/error-prone today?
+      placeholder: When grading ..., I currently have to ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe the feature or behavior you would like added.
+      placeholder: I would like TA-GHS to ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Expected Outcome / Acceptance Criteria
+      description: How will we know this feature works as intended?
+      placeholder: |
+        - [ ] ...
+        - [ ] ...
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context
+      description: Alternatives considered, mockups, screenshots, or related issues/PRs.
+      placeholder: Add any extra details or references...
+    validations:
+      required: false
