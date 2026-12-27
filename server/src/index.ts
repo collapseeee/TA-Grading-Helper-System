@@ -30,6 +30,7 @@ import {
 import {
   compileAndEvaluateAll,
   compileAndEvaluateStudent,
+  sanitizeStdinInput,
   separatePromptsFromOutput,
 } from './runner.js';
 import {
@@ -598,7 +599,7 @@ app.patch('/api/assignments/:id', async (req: Request, res: Response) => {
       assignment.cliArgs = parseCliArgs(body.cliArgs);
     }
     if (typeof body.stdinInput === 'string') {
-      assignment.stdinInput = body.stdinInput;
+      assignment.stdinInput = sanitizeStdinInput(body.stdinInput);
     }
     if (body.timeoutMs !== undefined) {
       const parsedTimeout = Number(body.timeoutMs);
@@ -854,7 +855,7 @@ app.post(
 
       const assignmentType = parseAssignmentType(req.body.assignmentType);
       const effectiveStdinInput =
-        assignmentType === 'written' ? '' : String(req.body.stdinInput ?? '');
+        assignmentType === 'written' ? '' : sanitizeStdinInput(String(req.body.stdinInput ?? ''));
       const stripInteractivePrompts =
         req.body.stripInteractivePrompts === undefined
           ? effectiveStdinInput.trim().length > 0
@@ -1095,7 +1096,7 @@ app.post(
       }
 
       const effectiveStdinInput =
-        assignmentType === 'written' ? '' : String(req.body.stdinInput ?? '');
+        assignmentType === 'written' ? '' : sanitizeStdinInput(String(req.body.stdinInput ?? ''));
       const stripInteractivePrompts =
         req.body.stripInteractivePrompts === undefined
           ? effectiveStdinInput.trim().length > 0
@@ -1282,7 +1283,7 @@ app.post('/api/students/:id/rerun', async (req: Request, res: Response) => {
       if ('customStdin' in body) {
         student.customStdin =
           typeof body.customStdin === 'string' && body.customStdin.length > 0
-            ? body.customStdin
+            ? sanitizeStdinInput(body.customStdin)
             : null;
       }
       if ('customCliArgs' in body) {

@@ -902,6 +902,9 @@ async function handleSubmit() {
                 placeholder="1&#10;2&#10;exit"
                 class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
               />
+              <p class="mt-1 text-[11px] text-slate-400">
+                Trailing spaces on each line are automatically trimmed; leave a blank line at the end to simulate pressing Enter to stop.
+              </p>
             </div>
 
             <div>

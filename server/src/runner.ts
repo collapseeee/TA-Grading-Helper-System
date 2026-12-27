@@ -36,6 +36,17 @@ interface SpawnCaptureResult {
   durationMs: number;
 }
 
+export function sanitizeStdinInput(raw: string): string {
+  if (!raw) return '';
+  const normalized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const hadTrailingNewline = normalized.endsWith('\n');
+  const sanitized = normalized
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+$/g, ''))
+    .join('\n');
+  return hadTrailingNewline ? sanitized : `${sanitized}\n`;
+}
+
 export function splitStdinLines(stdinInput: string): string[] {
   if (!stdinInput) return [];
   const normalized = stdinInput.replace(/\r\n/g, '\n');
@@ -186,7 +197,9 @@ function runProcessWithTimeout(
     let feedTimer: ReturnType<typeof setTimeout> | null = null;
     let stdinClosed = false;
 
-    const stdinLines = stdinData && stdinData.length > 0 ? splitStdinLines(stdinData) : [];
+    const sanitizedStdin =
+      stdinData && stdinData.length > 0 ? sanitizeStdinInput(stdinData) : '';
+    const stdinLines = sanitizedStdin.length > 0 ? splitStdinLines(sanitizedStdin) : [];
     let allStdinSent = stdinLines.length === 0;
     let nextLineIdx = 0;
 
@@ -437,7 +450,7 @@ export async function executeStudent(
   await injectAuthoritativeCsv(assignmentId, student, assignment, discoveredCsvLiterals);
 
   const cliArgs = student.customCliArgs ?? assignment.cliArgs;
-  const stdinInput = student.customStdin ?? assignment.stdinInput;
+  const stdinInput = sanitizeStdinInput(student.customStdin ?? assignment.stdinInput ?? '');
 
   const res = await runProcessWithTimeout(
     'java',

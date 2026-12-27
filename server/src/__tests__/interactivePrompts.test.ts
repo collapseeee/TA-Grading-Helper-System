@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   compileAndEvaluateStudent,
+  sanitizeStdinInput,
   separatePromptsFromOutput,
   splitStdinLines,
 } from '../runner.js';
@@ -70,6 +71,14 @@ describe('Interactive stdin prompt separation & real JDK execution', () => {
     if (tmpWorkspaceDir) {
       await fs.rm(tmpWorkspaceDir, { recursive: true, force: true }).catch(() => {});
     }
+  });
+
+  it('sanitizes trailing spaces/tabs per line while preserving intentional blank Enter lines', () => {
+    expect(sanitizeStdinInput('')).toBe('');
+    expect(sanitizeStdinInput('4\n-3\n25\n ')).toBe('4\n-3\n25\n\n');
+    expect(sanitizeStdinInput('4\n-3\n25\n\n')).toBe('4\n-3\n25\n\n');
+    expect(sanitizeStdinInput('4 \n-3\t\n25')).toBe('4\n-3\n25\n');
+    expect(sanitizeStdinInput('4 \r\n-3\t\r\n25\r\n ')).toBe('4\n-3\n25\n\n');
   });
 
   it('splits stdinInput lines while preserving intentional trailing blank line for <Enter>', () => {
@@ -226,5 +235,47 @@ public class Main {
     expect(student.score).toBe(10);
     expect(student.execution?.cleanStdout).toBe(student.execution?.rawStdout);
     expect(student.execution?.interactiveTranscript).toBe('');
+  }, 30_000);
+
+  it('terminates cleanly on line.isEmpty() when stdinInput ends with a whitespace-only line', async () => {
+    const javaSource = `
+import java.util.*;
+
+public class Main {
+  public static void main(String[] args) {
+    Scanner sc = new Scanner(System.in);
+    List<Integer> nums = new ArrayList<>();
+    while (true) {
+      System.out.print("$> Enter the numbers: ");
+      String line = sc.nextLine();
+      if (line.isEmpty()) break;
+      nums.add(Integer.parseInt(line));
+    }
+    nums.sort(Collections.reverseOrder());
+    System.out.println("$> Sorted array is: " + nums);
+  }
+}
+`;
+    const asg = makeAssignment({
+      id: 'whitespace-enter-lab',
+      stdinInput: '4\n-3\n25\n ',
+      expectedOutput: '$> Sorted array is: [25, 4, -3]',
+      stripInteractivePrompts: true,
+    });
+    const rawDir = path.join(tmpWorkspaceDir, 'assignments', asg.id, 'students', '692115003', 'raw');
+    await fs.mkdir(rawDir, { recursive: true });
+    await fs.writeFile(path.join(rawDir, 'Main.java'), javaSource, 'utf-8');
+
+    const student = makeStudent({ studentId: '692115003' });
+    await compileAndEvaluateStudent(asg.id, student, asg);
+
+    expect(student.execution?.compileSuccess).toBe(true);
+    expect(student.execution?.timedOut).toBe(false);
+    expect(student.execution?.exitCode).toBe(0);
+    expect(student.execution?.stderr).toBe('');
+    expect(student.status).toBe('CORRECT');
+    expect(student.score).toBe(10);
+    expect(student.execution?.cleanStdout).toBe('$> Sorted array is: [25, 4, -3]');
+    expect(student.execution?.interactiveTranscript).toContain('$> Enter the numbers: <Enter>');
   }, 30_000);
 });
