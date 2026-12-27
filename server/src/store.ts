@@ -384,6 +384,7 @@ export async function listAssignmentSummaries(): Promise<AssignmentSummary[]> {
       id: config.id,
       name: config.name,
       ...(config.courseName ? { courseName: config.courseName } : {}),
+      ...(config.note ? { note: config.note } : {}),
       dueDate: config.dueDate,
       maxScore: config.maxScore,
       createdAt: config.createdAt,
