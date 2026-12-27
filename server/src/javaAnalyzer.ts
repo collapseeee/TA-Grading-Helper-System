@@ -10,6 +10,8 @@ import type { AssignmentConfig, StudentSubmission } from './types.js';
 const PACKAGE_REGEX = /\bpackage\s+([\w.]+)\s*;/;
 const MAIN_METHOD_REGEX =
   /\b(?:public\s+static|static\s+public)\s+void\s+main\s*\(\s*(?:final\s+)?String(?:\s*\[\s*\]\s*\w+|\s+\w+\s*\[\s*\]|\s*\.\.\.\s*\w+)/;
+const PUBLIC_TYPE_REGEX =
+  /\bpublic\s+(?:(?:final|abstract|sealed|non-sealed|static)\s+)*(?:class|interface|enum|record)\s+([A-Za-z_$][\w$]*)\b/;
 const CSV_LITERAL_REGEX = /"((?:\\.|[^"\\])*?\.csv)"/gi;
 
 function scoreJavaSourcePath(relPath: string): number {
@@ -43,6 +45,80 @@ export function stripJavaComments(source: string): string {
       return ' ';
     }
   );
+}
+
+function maskLiteralsKeepLength(strippedSource: string): string {
+  return strippedSource.replace(
+    /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g,
+    (match) => ' '.repeat(match.length)
+  );
+}
+
+export function extractPublicTypeName(strippedSource: string): string | null {
+  const masked = maskLiteralsKeepLength(strippedSource);
+  const match = masked.match(PUBLIC_TYPE_REGEX);
+  return match?.[1] ?? null;
+}
+
+/**
+ * Finds the enclosing `class`/`enum`/`record` name for the `main(String[])`
+ * method inside comment-stripped Java source, falling back to `fallbackClassName`
+ * if no enclosing declaration can be determined.
+ */
+export function extractMainClassName(
+  strippedSource: string,
+  fallbackClassName: string
+): string {
+  const masked = maskLiteralsKeepLength(strippedSource);
+  const mainMatch = MAIN_METHOD_REGEX.exec(masked);
+  if (!mainMatch) return fallbackClassName;
+
+  const limit = mainMatch.index;
+  const classTokenRegex = /\b(?:class|enum|record)\s+([A-Za-z_$][\w$]*)\b/g;
+  const stack: Array<{ name: string; depth: number }> = [];
+  let pendingClassName: string | null = null;
+  let braceDepth = 0;
+
+  let i = 0;
+  while (i < limit) {
+    classTokenRegex.lastIndex = i;
+    const ch = masked[i];
+    if (ch === '{') {
+      braceDepth++;
+      if (pendingClassName) {
+        stack.push({ name: pendingClassName, depth: braceDepth });
+        pendingClassName = null;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '}') {
+      while (stack.length > 0 && stack[stack.length - 1].depth === braceDepth) {
+        stack.pop();
+      }
+      braceDepth = Math.max(0, braceDepth - 1);
+      i++;
+      continue;
+    }
+    if (ch === ';') {
+      pendingClassName = null;
+      i++;
+      continue;
+    }
+    const nextMatch = classTokenRegex.exec(masked);
+    if (nextMatch && nextMatch.index === i && nextMatch.index < limit) {
+      // Skip `Foo.class` literal references
+      const prevChar = i > 0 ? masked[i - 1] : '';
+      if (prevChar !== '.') {
+        pendingClassName = nextMatch[1];
+      }
+      i = nextMatch.index + nextMatch[0].length;
+      continue;
+    }
+    i++;
+  }
+
+  return stack.length > 0 ? stack[stack.length - 1].name : fallbackClassName;
 }
 
 export interface PreparedSandbox {
@@ -86,12 +162,14 @@ export async function prepareStudentSandbox(
     const pkgName = pkgMatch?.[1] ?? '';
 
     const originalFileName = path.posix.basename(relJavaPath.replace(/\\/g, '/'));
-    const className = originalFileName.replace(/\.java$/i, '');
+    const fallbackClassName = originalFileName.replace(/\.java$/i, '');
+    const publicTypeName = extractPublicTypeName(stripped);
+    const sandboxFileName = publicTypeName ? `${publicTypeName}.java` : originalFileName;
 
     const targetDir = pkgName ? path.join(srcDir, ...pkgName.split('.')) : srcDir;
     await fs.mkdir(targetDir, { recursive: true });
 
-    const targetFilePath = path.join(targetDir, originalFileName);
+    const targetFilePath = path.join(targetDir, sandboxFileName);
     const candidateScore = scoreJavaSourcePath(relJavaPath);
     const prevScore = writtenTargets.get(targetFilePath);
     if (prevScore === undefined || candidateScore > prevScore) {
@@ -100,7 +178,8 @@ export async function prepareStudentSandbox(
     }
 
     if (MAIN_METHOD_REGEX.test(stripped)) {
-      const fqcn = pkgName ? `${pkgName}.${className}` : className;
+      const mainClassName = extractMainClassName(stripped, fallbackClassName);
+      const fqcn = pkgName ? `${pkgName}.${mainClassName}` : mainClassName;
       const isBoilerplate = isVsCodeBoilerplateApp(fqcn, stripped);
       const prevFlag = detectedBoilerplate.get(fqcn);
       if (prevFlag === undefined) {

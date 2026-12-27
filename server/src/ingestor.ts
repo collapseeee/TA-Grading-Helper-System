@@ -567,8 +567,9 @@ function stripCommentsForScan(source: string): string {
 }
 
 /**
- * Strips Canvas-appended duplicate suffixes (e.g. Main-1.java -> Main.java)
- * when the file declares a matching public type `<BaseName>`.
+ * Strips Canvas-appended duplicate suffixes (e.g. Tutorial3(1).java -> Tutorial3.java,
+ * Tutorial3 (2).java -> Tutorial3.java, Main-2.java -> Main.java) as long as the
+ * cleaned target does not collide with an existing distinct .java file.
  */
 export async function normalizeCanvasJavaSuffixes(rawDir: string): Promise<void> {
   const files = await collectFilesRecursive(rawDir);
@@ -577,24 +578,32 @@ export async function normalizeCanvasJavaSuffixes(rawDir: string): Promise<void>
 
     const dirName = path.posix.dirname(rel);
     const base = path.posix.basename(rel);
-    const suffixMatch = base.match(/^(?<cleanName>.+)-\d+\.java$/i);
-    if (!suffixMatch?.groups) continue;
+    const cleanedBase = base.replace(/\s*(?:\(\d+\)|-\d+)(?=\.java$)/i, '').trim();
+    if (!cleanedBase || cleanedBase === base) continue;
+    const stem = cleanedBase.replace(/\.java$/i, '').trim();
+    if (!stem) continue;
 
-    const cleanBase = suffixMatch.groups.cleanName;
+    const cleanRel = dirName === '.' ? cleanedBase : `${dirName}/${cleanedBase}`;
     const fullOldPath = path.join(rawDir, rel);
-    const content = await fs.readFile(fullOldPath, 'utf-8');
-    const stripped = stripCommentsForScan(content);
-
-    const publicTypeRegex = new RegExp(
-      `\\bpublic\\s+(?:final\\s+|abstract\\s+)?(?:class|interface|enum|record)\\s+${escapeRegExp(cleanBase)}\\b`
-    );
-
-    if (!publicTypeRegex.test(stripped)) continue;
-
-    const cleanRel = dirName === '.' ? `${cleanBase}.java` : `${dirName}/${cleanBase}.java`;
     const fullNewPath = path.join(rawDir, cleanRel);
 
-    await fs.rename(fullOldPath, fullNewPath);
+    if (rel.toLowerCase() !== cleanRel.toLowerCase()) {
+      try {
+        await fs.access(fullNewPath);
+        // Distinct target already exists; avoid overwriting student code
+        continue;
+      } catch {
+        // Safe to rename
+      }
+      await fs.rename(fullOldPath, fullNewPath);
+    } else if (rel !== cleanRel) {
+      const tmpPath = path.join(
+        path.dirname(fullOldPath),
+        `__rename_tmp_${Date.now()}_${Math.random().toString(36).slice(2)}.java`
+      );
+      await fs.rename(fullOldPath, tmpPath);
+      await fs.rename(tmpPath, fullNewPath);
+    }
   }
 }
 
