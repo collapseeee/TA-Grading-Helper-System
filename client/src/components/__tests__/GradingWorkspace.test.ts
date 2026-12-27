@@ -802,4 +802,167 @@ describe('GradingWorkspace per-student display and save isolation', () => {
     expect((emitted![0][0] as StudentSubmission).javaFiles).toEqual(['Tutorial3.java']);
     expect(wrapper.find('[data-testid="rename-file-input"]').exists()).toBe(false);
   });
+
+  it('copies single-file Java code directly, shows Copied! status, and resets after 2s', async () => {
+    vi.useFakeTimers();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const singleCode = 'public class Main {\n  public static void main(String[] a) {}\n}';
+    mockApi.fetchStudentSource.mockResolvedValue({ file: 'Main.java', content: singleCode });
+
+    const student = makeStudent({
+      studentId: '692115070',
+      studentName: 'Single File Student',
+      javaFiles: ['Main.java'],
+      imageFiles: [],
+    });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: ASSIGNMENT,
+        students: [student],
+        selectedStudentId: '692115070',
+      },
+    });
+    await flushPromises();
+
+    const btn = wrapper.get('[data-testid="copy-all-code-btn"]');
+    expect(btn.text()).toBe('Copy All Code');
+    expect((btn.element as HTMLButtonElement).disabled).toBe(false);
+
+    await btn.trigger('click');
+    await flushPromises();
+
+    expect(writeText).toHaveBeenCalledWith(singleCode);
+    expect(btn.text()).toContain('Copied! (3 lines)');
+
+    vi.advanceTimersByTime(2000);
+    await flushPromises();
+    expect(btn.text()).toBe('Copy All Code');
+
+    vi.useRealTimers();
+  });
+
+  it('fetches unopened files in parallel for multi-file Copy All Code and reuses cache', async () => {
+    vi.useFakeTimers();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const mainCode = 'public class Main {\n  Helper h = new Helper();\n}';
+    const helperCode = 'class Helper {\n  int x = 1;\n}';
+    mockApi.fetchStudentSource.mockImplementation((_asg, _sid, file: string) => {
+      if (file === 'Main.java') return Promise.resolve({ file, content: mainCode });
+      return Promise.resolve({ file, content: helperCode });
+    });
+
+    const student = makeStudent({
+      studentId: '692115071',
+      studentName: 'Multi File Student',
+      javaFiles: ['Main.java', 'Helper.java'],
+      imageFiles: [],
+    });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: ASSIGNMENT,
+        students: [student],
+        selectedStudentId: '692115071',
+      },
+    });
+    await flushPromises();
+
+    // Only Main.java was fetched when opening the student
+    expect(mockApi.fetchStudentSource).toHaveBeenCalledTimes(1);
+    const btn = wrapper.get('[data-testid="copy-all-code-btn"]');
+    expect(btn.text()).toBe('Copy All Code (2)');
+
+    await btn.trigger('click');
+    await flushPromises();
+
+    // Only Helper.java should be fetched on copy (Main.java reused from cache)
+    expect(mockApi.fetchStudentSource).toHaveBeenCalledTimes(2);
+    expect(mockApi.fetchStudentSource).toHaveBeenLastCalledWith(
+      ASSIGNMENT.id,
+      '692115071',
+      'Helper.java'
+    );
+    expect(writeText).toHaveBeenCalledWith(
+      `// ==================== Main.java ====================\n${mainCode}\n\n` +
+        `// ==================== Helper.java ====================\n${helperCode}`
+    );
+    expect(btn.text()).toContain('Copied! (2 files, 6 lines)');
+
+    vi.useRealTimers();
+  });
+
+  it('disables Copy All Code with 0 .java files, shows Copy Failed on error, and resets on student switch', async () => {
+    vi.useFakeTimers();
+    const writeText = vi.fn().mockRejectedValue(new Error('denied'));
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    mockApi.fetchStudentSource.mockResolvedValue({ file: 'Main.java', content: 'class Main {}' });
+
+    const withJava = makeStudent({
+      studentId: '692115072',
+      studentName: 'Has Java',
+      javaFiles: ['Main.java'],
+      imageFiles: [],
+    });
+    const noJava = makeStudent({
+      studentId: '692115073',
+      studentName: 'No Java',
+      javaFiles: [],
+      imageFiles: ['shot.png'],
+    });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: ASSIGNMENT,
+        students: [withJava, noJava],
+        selectedStudentId: '692115073',
+      },
+    });
+    await flushPromises();
+
+    // Disabled when student has 0 .java files
+    const btn = wrapper.get('[data-testid="copy-all-code-btn"]');
+    expect((btn.element as HTMLButtonElement).disabled).toBe(true);
+
+    // Switch to student with Java and trigger clipboard failure
+    await wrapper.setProps({ selectedStudentId: '692115072' });
+    await flushPromises();
+    expect((btn.element as HTMLButtonElement).disabled).toBe(false);
+
+    await btn.trigger('click');
+    await flushPromises();
+    expect(btn.text()).toContain('Copy Failed');
+
+    // Switching back clears error status immediately
+    await wrapper.setProps({ selectedStudentId: '692115073' });
+    await flushPromises();
+    expect(btn.text()).toBe('Copy All Code');
+
+    // Re-trigger error and confirm auto-reset after 2.5s
+    await wrapper.setProps({ selectedStudentId: '692115072' });
+    await flushPromises();
+    await btn.trigger('click');
+    await flushPromises();
+    expect(btn.text()).toContain('Copy Failed');
+
+    vi.advanceTimersByTime(2500);
+    await flushPromises();
+    expect(btn.text()).toBe('Copy All Code');
+
+    vi.useRealTimers();
+  });
 });

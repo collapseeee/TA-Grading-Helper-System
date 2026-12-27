@@ -4,6 +4,7 @@ import { diffLines } from 'diff';
 import Prism from 'prismjs';
 import 'prismjs/components/prism-java';
 import {
+  AlertCircle,
   AlertTriangle,
   Calendar,
   Check,
@@ -51,6 +52,7 @@ import {
   separatePromptsFromOutputClient,
   splitStdinLines,
 } from '../utils/interactiveOutput';
+import { assembleStudentJavaCode, copyTextToClipboard } from '../utils/copyCode';
 import DeadlinePicker from './DeadlinePicker.vue';
 import StudentSidebar from './StudentSidebar.vue';
 import WrittenViewer from './WrittenViewer.vue';
@@ -162,7 +164,21 @@ const renameDraft = ref('');
 const renamingInProgress = ref(false);
 const renameError = ref('');
 const renameInputRef = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
+const copyCodeState = ref<'idle' | 'loading' | 'success' | 'error'>('idle');
+const copyCodeSummary = ref('');
+let copyCodeResetTimer: ReturnType<typeof setTimeout> | null = null;
+let copyCodeRunToken = 0;
 let sourceLoadToken = 0;
+
+function resetCopyCodeState() {
+  copyCodeRunToken++;
+  if (copyCodeResetTimer !== null) {
+    clearTimeout(copyCodeResetTimer);
+    copyCodeResetTimer = null;
+  }
+  copyCodeState.value = 'idle';
+  copyCodeSummary.value = '';
+}
 let lastLoadedStudentId: string | null = null;
 
 // Grading dock state
@@ -353,6 +369,7 @@ watch(
       editingSource.value = false;
       renamingFile.value = null;
       renameError.value = '';
+      resetCopyCodeState();
       sourceCache.value = {};
 
       if (!isWrittenAssignment.value && student.javaFiles.length > 0) {
@@ -513,6 +530,73 @@ function toggleEditMode() {
   const relPath = activeArtifactTab.value.slice(5);
   draftSource.value = sourceCache.value[relPath] ?? '';
   editingSource.value = !editingSource.value;
+}
+
+async function handleCopyAllCode() {
+  const student = currentStudent.value;
+  if (!student || student.javaFiles.length === 0 || copyCodeState.value === 'loading') {
+    return;
+  }
+
+  resetCopyCodeState();
+  const token = copyCodeRunToken;
+  const studentId = student.studentId;
+  const files = [...student.javaFiles];
+  copyCodeState.value = 'loading';
+
+  try {
+    const entries = await Promise.all(
+      files.map(async (relPath) => {
+        const cached = sourceCache.value[relPath];
+        if (cached !== undefined) {
+          return { path: relPath, content: cached };
+        }
+        const res = await fetchStudentSource(props.assignment.id, studentId, relPath);
+        if (token === copyCodeRunToken && currentStudent.value?.studentId === studentId) {
+          sourceCache.value = { ...sourceCache.value, [relPath]: res.content };
+        }
+        return { path: relPath, content: res.content };
+      })
+    );
+
+    if (token !== copyCodeRunToken || currentStudent.value?.studentId !== studentId) {
+      return;
+    }
+
+    const assembled = assembleStudentJavaCode(entries);
+    await copyTextToClipboard(assembled.text);
+
+    if (token !== copyCodeRunToken || currentStudent.value?.studentId !== studentId) {
+      return;
+    }
+
+    const lineLabel = `${assembled.lineCount} ${assembled.lineCount === 1 ? 'line' : 'lines'}`;
+    copyCodeSummary.value =
+      assembled.fileCount > 1
+        ? `Copied! (${assembled.fileCount} files, ${lineLabel})`
+        : `Copied! (${lineLabel})`;
+    copyCodeState.value = 'success';
+    copyCodeResetTimer = setTimeout(() => {
+      if (token === copyCodeRunToken) {
+        copyCodeState.value = 'idle';
+        copyCodeSummary.value = '';
+        copyCodeResetTimer = null;
+      }
+    }, 2000);
+  } catch {
+    if (token !== copyCodeRunToken || currentStudent.value?.studentId !== studentId) {
+      return;
+    }
+    copyCodeState.value = 'error';
+    copyCodeSummary.value = 'Copy Failed';
+    copyCodeResetTimer = setTimeout(() => {
+      if (token === copyCodeRunToken) {
+        copyCodeState.value = 'idle';
+        copyCodeSummary.value = '';
+        copyCodeResetTimer = null;
+      }
+    }, 2500);
+  }
 }
 
 async function handleSaveEditedJava() {
@@ -728,7 +812,10 @@ function onKeyDown(e: KeyboardEvent) {
 }
 
 onMounted(() => window.addEventListener('keydown', onKeyDown));
-onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeyDown);
+  resetCopyCodeState();
+});
 </script>
 
 <template>
@@ -1175,29 +1262,58 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
               </template>
             </div>
 
-            <div
-              v-if="activeArtifactTab.startsWith('java:')"
-              class="flex shrink-0 items-center gap-1.5"
-            >
-              <button
-                v-if="editingSource"
-                type="button"
-                class="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
-                :disabled="savingSource"
-                @click="handleSaveEditedJava"
-              >
-                <Loader2 v-if="savingSource" class="h-3.5 w-3.5 animate-spin" />
-                <Save v-else class="h-3.5 w-3.5" />
-                Save &amp; Re-run
-              </button>
+            <div class="flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
-                class="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800"
-                @click="toggleEditMode"
+                data-testid="copy-all-code-btn"
+                class="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+                :class="
+                  copyCodeState === 'success'
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                    : copyCodeState === 'error'
+                    ? 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                    : 'border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800 hover:text-slate-100'
+                "
+                :disabled="currentStudent.javaFiles.length === 0 || copyCodeState === 'loading'"
+                @click="handleCopyAllCode"
               >
-                <Pencil class="h-3.5 w-3.5" />
-                {{ editingSource ? 'Cancel Edit' : 'Edit & Re-run' }}
+                <Loader2 v-if="copyCodeState === 'loading'" class="h-3.5 w-3.5 animate-spin" />
+                <Check v-else-if="copyCodeState === 'success'" class="h-3.5 w-3.5 text-emerald-400" />
+                <AlertCircle v-else-if="copyCodeState === 'error'" class="h-3.5 w-3.5 text-rose-400" />
+                <Copy v-else class="h-3.5 w-3.5" />
+                <span v-if="copyCodeState === 'loading'">Copying...</span>
+                <span v-else-if="copyCodeState === 'success'">{{ copyCodeSummary }}</span>
+                <span v-else-if="copyCodeState === 'error'">Copy Failed</span>
+                <span v-else>
+                  {{
+                    currentStudent.javaFiles.length > 1
+                      ? `Copy All Code (${currentStudent.javaFiles.length})`
+                      : 'Copy All Code'
+                  }}
+                </span>
               </button>
+
+              <template v-if="activeArtifactTab.startsWith('java:')">
+                <button
+                  v-if="editingSource"
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+                  :disabled="savingSource"
+                  @click="handleSaveEditedJava"
+                >
+                  <Loader2 v-if="savingSource" class="h-3.5 w-3.5 animate-spin" />
+                  <Save v-else class="h-3.5 w-3.5" />
+                  Save &amp; Re-run
+                </button>
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800"
+                  @click="toggleEditMode"
+                >
+                  <Pencil class="h-3.5 w-3.5" />
+                  {{ editingSource ? 'Cancel Edit' : 'Edit & Re-run' }}
+                </button>
+              </template>
             </div>
           </div>
 
