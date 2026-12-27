@@ -30,6 +30,7 @@ import type {
   CanvasCourseSummary,
 } from '../types';
 import { getTodayBeforeMidnightIso } from '../utils/deadline';
+import { sanitizeStdinInput, splitStdinLines } from '../utils/interactiveOutput';
 import DeadlinePicker from './DeadlinePicker.vue';
 
 const props = defineProps<{
@@ -92,6 +93,25 @@ const ALWAYS_IGNORED_FOLDER_SEGMENTS = new Set([
 ]);
 
 const BUILD_OUTPUT_SEGMENTS = new Set(['bin', 'target', 'build']);
+
+const stdinPreviewLines = computed(() =>
+  splitStdinLines(sanitizeStdinInput(stdinInput.value))
+);
+
+const stdinEndsWithBlankLine = computed(
+  () =>
+    stdinPreviewLines.value.length > 0 &&
+    stdinPreviewLines.value[stdinPreviewLines.value.length - 1] === ''
+);
+
+function appendBlankEnterLine() {
+  if (!stdinInput.value) {
+    stdinInput.value = '\n';
+    return;
+  }
+  const base = sanitizeStdinInput(stdinInput.value);
+  stdinInput.value = `${base}\n`;
+}
 
 const folderSummaryLabel = computed(() => {
   if (submissionFolderFiles.value.length === 0) {
@@ -893,15 +913,47 @@ async function handleSubmit() {
 
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
-              <label class="mb-1 block text-xs font-medium text-slate-300">
-                Simulated <code class="text-sky-300">stdin</code> Input (for Scanner)
-              </label>
+              <div class="mb-1 flex items-center justify-between gap-2">
+                <label class="block text-xs font-medium text-slate-300">
+                  Simulated <code class="text-sky-300">stdin</code> Input (for Scanner)
+                </label>
+                <button
+                  type="button"
+                  data-testid="add-blank-enter-btn"
+                  class="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] font-medium text-amber-300 hover:border-amber-500/50 hover:bg-slate-800"
+                  title="Append an empty Enter line to stop Scanner loops"
+                  @click="appendBlankEnterLine"
+                >
+                  + Blank &lt;Enter&gt; line
+                </button>
+              </div>
               <textarea
                 v-model="stdinInput"
                 rows="5"
                 placeholder="1&#10;2&#10;exit"
                 class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
               />
+              <div
+                v-if="stdinPreviewLines.length > 0"
+                data-testid="stdin-preview-bar"
+                class="mt-1.5 flex flex-wrap items-center gap-2 text-[11px]"
+              >
+                <span class="font-mono text-slate-300">
+                  {{ stdinPreviewLines.length }} line{{ stdinPreviewLines.length === 1 ? '' : 's' }} sent
+                </span>
+                <span
+                  v-if="stdinEndsWithBlankLine"
+                  class="rounded border border-emerald-500/35 bg-emerald-500/15 px-1.5 py-0.5 font-medium text-emerald-300"
+                >
+                  Ends with &lt;Enter&gt;
+                </span>
+                <span
+                  v-else
+                  class="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-medium text-slate-400"
+                >
+                  No trailing &lt;Enter&gt;
+                </span>
+              </div>
               <p class="mt-1 text-[11px] text-slate-400">
                 Trailing spaces on each line are automatically trimmed; leave a blank line at the end to simulate pressing Enter to stop.
               </p>

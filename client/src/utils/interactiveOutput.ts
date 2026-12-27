@@ -4,6 +4,17 @@ export interface SeparatedClientStdout {
   interactiveTranscript: string;
 }
 
+export function sanitizeStdinInput(raw: string): string {
+  if (!raw) return '';
+  const normalized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const hadTrailingNewline = normalized.endsWith('\n');
+  const sanitized = normalized
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+$/g, ''))
+    .join('\n');
+  return hadTrailingNewline ? sanitized : `${sanitized}\n`;
+}
+
 export function splitStdinLines(stdinInput: string): string[] {
   if (!stdinInput) return [];
   const normalized = stdinInput.replace(/\r\n/g, '\n');
