@@ -354,8 +354,14 @@ function formatLastEdit(iso: string): string {
                   <span class="truncate">{{ item.courseName }}</span>
                 </button>
               </div>
-              <h2 class="truncate text-sm font-semibold text-slate-100 group-hover:text-amber-300">
-                {{ item.name }}
+              <h2 class="flex items-center gap-1.5 truncate text-sm font-semibold text-slate-100 group-hover:text-amber-300">
+                <span class="truncate">{{ item.name }}</span>
+                <span
+                  v-if="item.runnerType === 'web-repo'"
+                  class="shrink-0 rounded border border-indigo-500/35 bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300"
+                >
+                  Web Dev
+                </span>
               </h2>
               <div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-400">
                 <span class="inline-flex items-center gap-1">

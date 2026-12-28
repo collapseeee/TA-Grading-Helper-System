@@ -6,10 +6,14 @@ import {
   FileArchive,
   FileSpreadsheet,
   FolderOpen,
+  Globe,
   Loader2,
   PenTool,
+  Plus,
   RefreshCw,
   Settings2,
+  ShieldCheck,
+  Trash2,
   Upload,
   X,
 } from 'lucide-vue-next';
@@ -17,8 +21,11 @@ import {
   fetchCanvasAssignmentMeta,
   fetchCanvasAssignments,
   fetchCanvasCourses,
+  fetchCanvasWebSubmissionsPreview,
+  fetchCourseRosters,
   setupAssignment,
   setupCanvasAssignment,
+  setupWebAssignment,
   updateAssignment,
   updateAssignmentAnswerKey,
 } from '../api/client';
@@ -28,6 +35,10 @@ import type {
   AssignmentType,
   CanvasAssignmentSummary,
   CanvasCourseSummary,
+  CanvasWebSubmissionsPreviewResponse,
+  CourseRosterSummary,
+  NpmScriptStep,
+  RubricCriterion,
 } from '../types';
 import { getTodayBeforeMidnightIso } from '../utils/deadline';
 import { sanitizeStdinInput, splitStdinLines } from '../utils/interactiveOutput';
@@ -44,13 +55,106 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'completed', payload: AppStatePayload): void;
+  (e: 'open-canvas-settings'): void;
 }>();
 
 const name = ref('');
 const courseName = ref('');
 const assignmentType = ref<AssignmentType>('coding');
+const runnerMode = ref<'java-cli' | 'web-repo'>('java-cli');
 const dueDate = ref('');
 const maxScore = ref(10);
+
+// Web Dev (GitHub Repo) setup state
+const webCourseId = ref('');
+const webLabKeyword = ref('');
+const webLabStartDate = ref('');
+const webLateDeadline = ref('');
+const webMinCommits = ref(3);
+const webPreviewCommand = ref('npm start');
+const webAutoCleanupNodeModules = ref(true);
+const webPipelineCommands = ref<NpmScriptStep[]>([]);
+const webRubric = ref<RubricCriterion[]>([]);
+const webSourceMode = ref<'zip' | 'csv' | 'reuse' | 'canvas'>('zip');
+const webSubmissionZip = ref<File | null>(null);
+const webRosterCsv = ref<File | null>(null);
+const webReuseCourseId = ref('');
+const savedCourseRosters = ref<CourseRosterSummary[]>([]);
+const webCanvasPreview = ref<CanvasWebSubmissionsPreviewResponse | null>(null);
+const loadingWebCanvasPreview = ref(false);
+const webCanvasPreviewError = ref('');
+const webPreviewExpanded = ref(false);
+const webRepoOverrides = ref<Record<string, string>>({});
+
+function defaultWebPipeline(): NpmScriptStep[] {
+  return [
+    { id: 'warmup', label: 'Warmup', command: 'npm run warmup', timeoutMs: 30000, required: true },
+    { id: 'slow', label: 'Slow', command: 'npm run slow', timeoutMs: 30000, required: true },
+    { id: 'test', label: 'Test', command: 'npm test', timeoutMs: 30000, required: true },
+  ];
+}
+
+function defaultWebRubric(): RubricCriterion[] {
+  return [
+    { id: 'lab-achievement', label: 'Lab Achievement', maxScore: 8 },
+    { id: 'github-usage', label: 'GitHub Usage', maxScore: 1 },
+    { id: 'in-class-explanation', label: 'In-Class Explanation', maxScore: 1 },
+  ];
+}
+
+function addWebScriptStep() {
+  webPipelineCommands.value = [
+    ...webPipelineCommands.value,
+    {
+      id: `step-${Date.now()}`,
+      label: '',
+      command: 'npm run ',
+      timeoutMs: 30000,
+      required: true,
+    },
+  ];
+}
+
+function removeWebScriptStep(idx: number) {
+  webPipelineCommands.value = webPipelineCommands.value.filter((_, i) => i !== idx);
+}
+
+function addRubricCriterion() {
+  webRubric.value = [
+    ...webRubric.value,
+    { id: `crit-${Date.now()}`, label: '', maxScore: 1 },
+  ];
+}
+
+function removeRubricCriterion(idx: number) {
+  webRubric.value = webRubric.value.filter((_, i) => i !== idx);
+}
+
+const webRubricTotal = computed(() =>
+  webRubric.value.reduce((sum, r) => sum + (Number(r.maxScore) || 0), 0)
+);
+
+function onWebZipSelected(event: Event) {
+  const input = event.target as HTMLInputElement;
+  webSubmissionZip.value = input.files?.[0] ?? null;
+}
+
+function onWebCsvSelected(event: Event) {
+  const input = event.target as HTMLInputElement;
+  webRosterCsv.value = input.files?.[0] ?? null;
+}
+
+async function loadSavedCourseRosters() {
+  try {
+    const res = await fetchCourseRosters();
+    savedCourseRosters.value = res.courses;
+    if (!webReuseCourseId.value && res.courses.length > 0) {
+      webReuseCourseId.value = res.courses[0].courseId;
+    }
+  } catch {
+    // Non-fatal
+  }
+}
 const expectedOutput = ref('');
 const authoritativeCsvName = ref('data.csv');
 const cliArgs = ref('');
@@ -159,8 +263,28 @@ watch(
       name.value = '';
       courseName.value = '';
       assignmentType.value = 'coding';
+      runnerMode.value = 'java-cli';
       submissionMode.value = props.hasSavedCanvasToken ? 'canvas' : 'zip';
       dueDate.value = getTodayBeforeMidnightIso();
+      const baseDueMs = Date.parse(dueDate.value) || Date.now();
+      webCourseId.value = '';
+      webLabKeyword.value = '';
+      webLabStartDate.value = new Date(baseDueMs - 7 * 24 * 60 * 60 * 1000).toISOString();
+      webLateDeadline.value = new Date(baseDueMs + 7 * 24 * 60 * 60 * 1000).toISOString();
+      webMinCommits.value = 3;
+      webPreviewCommand.value = 'npm start';
+      webAutoCleanupNodeModules.value = true;
+      webPipelineCommands.value = defaultWebPipeline();
+      webRubric.value = defaultWebRubric();
+      webSourceMode.value = 'zip';
+      webSubmissionZip.value = null;
+      webRosterCsv.value = null;
+      webReuseCourseId.value = '';
+      webCanvasPreview.value = null;
+      webCanvasPreviewError.value = '';
+      webPreviewExpanded.value = false;
+      webRepoOverrides.value = {};
+      void loadSavedCourseRosters();
       maxScore.value = 10;
       expectedOutput.value = '';
       authoritativeCsvName.value = '';
@@ -195,6 +319,24 @@ watch(stdinInput, (val) => {
     stripInteractivePrompts.value = val.trim().length > 0;
   }
 });
+
+watch(
+  () => [props.hasSavedCanvasToken, props.savedCanvasBaseUrl] as const,
+  ([hasToken, baseUrl]) => {
+    if (baseUrl && !canvasBaseUrl.value.trim()) {
+      canvasBaseUrl.value = baseUrl;
+    }
+    if (
+      props.open &&
+      hasToken &&
+      canvasBaseUrl.value.trim() &&
+      canvasCourses.value.length === 0 &&
+      (submissionMode.value === 'canvas' || webSourceMode.value === 'canvas')
+    ) {
+      void loadCanvasCoursesList();
+    }
+  }
+);
 
 function onZipSelected(event: Event) {
   const input = event.target as HTMLInputElement;
@@ -284,7 +426,13 @@ async function onCourseSelected(event: Event) {
   const selectedCourse = canvasCourses.value.find((c) => c.id === courseId);
   if (selectedCourse) {
     courseName.value = formatCanvasCourseLabel(selectedCourse);
+    if (runnerMode.value === 'web-repo' && !webCourseId.value.trim()) {
+      webCourseId.value = selectedCourse.courseCode || selectedCourse.id;
+    }
   }
+  webCanvasPreview.value = null;
+  webCanvasPreviewError.value = '';
+  webRepoOverrides.value = {};
 
   loadingAssignments.value = true;
   pickerNotice.value = '';
@@ -308,7 +456,13 @@ function applyCanvasMetaToForm(
   if (meta.courseName) courseName.value = meta.courseName;
   if (meta.dueAt) {
     const ts = Date.parse(meta.dueAt);
-    if (!Number.isNaN(ts)) dueDate.value = new Date(ts).toISOString();
+    if (!Number.isNaN(ts)) {
+      dueDate.value = new Date(ts).toISOString();
+      if (runnerMode.value === 'web-repo') {
+        webLabStartDate.value = new Date(ts - 7 * 24 * 60 * 60 * 1000).toISOString();
+        webLateDeadline.value = new Date(ts + 7 * 24 * 60 * 60 * 1000).toISOString();
+      }
+    }
   }
   if (meta.pointsPossible && meta.pointsPossible > 0) {
     maxScore.value = meta.pointsPossible;
@@ -324,12 +478,52 @@ function applyCanvasMetaToForm(
   }
 }
 
+async function loadWebCanvasPreview() {
+  if (!props.hasSavedCanvasToken || !selectedCourseId.value || !selectedCanvasAssignmentId.value) {
+    webCanvasPreview.value = null;
+    webCanvasPreviewError.value = '';
+    return;
+  }
+  loadingWebCanvasPreview.value = true;
+  webCanvasPreviewError.value = '';
+  webRepoOverrides.value = {};
+  try {
+    const res = await fetchCanvasWebSubmissionsPreview({
+      courseId: selectedCourseId.value,
+      assignmentId: selectedCanvasAssignmentId.value,
+      baseUrl: canvasBaseUrl.value.trim() || undefined,
+      localCourseId: webCourseId.value.trim() || undefined,
+      labKeyword: webLabKeyword.value.trim() || undefined,
+    });
+    webCanvasPreview.value = res;
+    webPreviewExpanded.value = res.summary.multipleLinks > 0;
+  } catch (err) {
+    webCanvasPreview.value = null;
+    webCanvasPreviewError.value = (err as Error).message;
+  } finally {
+    loadingWebCanvasPreview.value = false;
+  }
+}
+
+function setWebRepoOverride(studentId: string, repoUrl: string) {
+  webRepoOverrides.value = {
+    ...webRepoOverrides.value,
+    [studentId]: repoUrl,
+  };
+}
+
 function onCanvasAssignmentSelected(event: Event) {
   const id = (event.target as HTMLSelectElement).value;
   selectedCanvasAssignmentId.value = id;
   const chosen = canvasAssignments.value.find((a) => a.id === id);
   if (chosen) {
     applyCanvasMetaToForm(chosen);
+  }
+  if (runnerMode.value === 'web-repo' && webSourceMode.value === 'canvas' && id) {
+    void loadWebCanvasPreview();
+  } else {
+    webCanvasPreview.value = null;
+    webCanvasPreviewError.value = '';
   }
 }
 
@@ -358,6 +552,70 @@ async function handleSubmit() {
 
   submitting.value = true;
   try {
+    if (props.mode === 'create' && runnerMode.value === 'web-repo') {
+      if (!webCourseId.value.trim()) {
+        errorMessage.value = 'Course ID is required for Web Dev mode.';
+        submitting.value = false;
+        return;
+      }
+      if (webSourceMode.value === 'zip' && !webSubmissionZip.value) {
+        errorMessage.value = 'Please select Mango Canvas submission.zip.';
+        submitting.value = false;
+        return;
+      }
+      if (webSourceMode.value === 'csv' && !webRosterCsv.value) {
+        errorMessage.value = 'Please select a roster CSV file.';
+        submitting.value = false;
+        return;
+      }
+      if (webSourceMode.value === 'reuse' && !webReuseCourseId.value) {
+        errorMessage.value = 'Select a saved course roster to reuse.';
+        submitting.value = false;
+        return;
+      }
+      if (webSourceMode.value === 'canvas') {
+        if (!props.hasSavedCanvasToken) {
+          errorMessage.value = 'Connect your Mango Canvas access token in settings first.';
+          submitting.value = false;
+          return;
+        }
+        if (!selectedCourseId.value || !selectedCanvasAssignmentId.value) {
+          errorMessage.value = 'Select a Mango Canvas course and assignment.';
+          submitting.value = false;
+          return;
+        }
+      }
+      const dueMs = Date.parse(isoDueDate) || Date.now();
+      const result = await setupWebAssignment({
+        name: name.value.trim(),
+        courseId: webCourseId.value.trim(),
+        courseName: courseName.value.trim() || undefined,
+        labKeyword: webLabKeyword.value.trim(),
+        labStartDate:
+          webLabStartDate.value || new Date(dueMs - 7 * 24 * 60 * 60 * 1000).toISOString(),
+        dueDate: isoDueDate,
+        lateDeadline:
+          webLateDeadline.value || new Date(dueMs + 7 * 24 * 60 * 60 * 1000).toISOString(),
+        minCommits: Number(webMinCommits.value) || 3,
+        pipelineCommands: webPipelineCommands.value.filter((s) => s.command.trim()),
+        previewCommand: webPreviewCommand.value.trim() || 'npm start',
+        autoCleanupNodeModules: webAutoCleanupNodeModules.value,
+        rubric: webRubric.value.filter((r) => r.label.trim()),
+        webSourceMode: webSourceMode.value,
+        submissionZip: webSourceMode.value === 'zip' ? webSubmissionZip.value : null,
+        rosterCsv: webSourceMode.value === 'csv' ? webRosterCsv.value : null,
+        reuseCourseId: webSourceMode.value === 'reuse' ? webReuseCourseId.value : undefined,
+        canvasBaseUrl: webSourceMode.value === 'canvas' ? canvasBaseUrl.value.trim() || undefined : undefined,
+        canvasCourseId: webSourceMode.value === 'canvas' ? selectedCourseId.value : undefined,
+        canvasAssignmentId: webSourceMode.value === 'canvas' ? selectedCanvasAssignmentId.value : undefined,
+        canvasAssignmentUrl:
+          webSourceMode.value === 'canvas' ? canvasAssignmentUrl.value.trim() || undefined : undefined,
+        repoOverrides: webSourceMode.value === 'canvas' ? webRepoOverrides.value : undefined,
+      });
+      emit('completed', result);
+      return;
+    }
+
     if (props.mode === 'create') {
       if (submissionMode.value === 'canvas') {
         if (!canvasAssignmentUrl.value.trim()) {
@@ -507,16 +765,16 @@ async function handleSubmit() {
           {{ errorMessage }}
         </div>
 
-        <div v-if="mode === 'create'" class="grid grid-cols-2 gap-2.5">
+        <div v-if="mode === 'create'" class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
           <button
             type="button"
             class="flex items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-left transition-colors"
             :class="
-              assignmentType === 'coding'
+              runnerMode === 'java-cli' && assignmentType === 'coding'
                 ? 'border-amber-500/60 bg-amber-500/15 text-amber-200'
                 : 'border-slate-700 bg-slate-950/70 text-slate-300 hover:bg-slate-800/60'
             "
-            @click="assignmentType = 'coding'"
+            @click="runnerMode = 'java-cli'; assignmentType = 'coding'"
           >
             <Code2 class="h-4 w-4 shrink-0 text-amber-400" />
             <div>
@@ -529,16 +787,34 @@ async function handleSubmit() {
             type="button"
             class="flex items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-left transition-colors"
             :class="
-              assignmentType === 'written'
+              runnerMode === 'java-cli' && assignmentType === 'written'
                 ? 'border-amber-500/60 bg-amber-500/15 text-amber-200'
                 : 'border-slate-700 bg-slate-950/70 text-slate-300 hover:bg-slate-800/60'
             "
-            @click="assignmentType = 'written'"
+            @click="runnerMode = 'java-cli'; assignmentType = 'written'"
           >
             <PenTool class="h-4 w-4 shrink-0 text-amber-400" />
             <div>
-              <div class="text-xs font-semibold">Handwriting / Written Exercise</div>
-              <div class="text-[11px] text-slate-400">PDFs, handwritten photos, text &amp; URLs</div>
+              <div class="text-xs font-semibold">Handwriting / Written</div>
+              <div class="text-[11px] text-slate-400">PDFs, photos, text &amp; Answer Key</div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            data-testid="mode-web-repo-btn"
+            class="flex items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-left transition-colors"
+            :class="
+              runnerMode === 'web-repo'
+                ? 'border-indigo-500/60 bg-indigo-500/15 text-indigo-200'
+                : 'border-slate-700 bg-slate-950/70 text-slate-300 hover:bg-slate-800/60'
+            "
+            @click="runnerMode = 'web-repo'; assignmentType = 'coding'"
+          >
+            <Globe class="h-4 w-4 shrink-0 text-indigo-400" />
+            <div>
+              <div class="text-xs font-semibold">Web Dev (GitHub Repo)</div>
+              <div class="text-[11px] text-slate-400">Clone/pull, npm scripts, preview &amp; rubric</div>
             </div>
           </button>
         </div>
@@ -579,13 +855,13 @@ async function handleSubmit() {
         </div>
 
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-12">
-          <div :class="assignmentType === 'coding' ? 'sm:col-span-6' : 'sm:col-span-12'">
+          <div :class="assignmentType === 'coding' && runnerMode !== 'web-repo' ? 'sm:col-span-6' : 'sm:col-span-12'">
             <label class="mb-1 block text-xs font-medium text-slate-300">
               Due Date (24h)
             </label>
             <DeadlinePicker v-model="dueDate" compact direction="past" />
           </div>
-          <div v-if="assignmentType === 'coding'" class="sm:col-span-4">
+          <div v-if="assignmentType === 'coding' && runnerMode !== 'web-repo'" class="sm:col-span-4">
             <label class="mb-1 block text-xs font-medium text-slate-300">
               Authoritative CSV Name
             </label>
@@ -596,7 +872,7 @@ async function handleSubmit() {
               class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
             />
           </div>
-          <div v-if="assignmentType === 'coding'" class="sm:col-span-2">
+          <div v-if="assignmentType === 'coding' && runnerMode !== 'web-repo'" class="sm:col-span-2">
             <label class="mb-1 block text-xs font-medium text-slate-300">Timeout (ms)</label>
             <input
               v-model.number="timeoutMs"
@@ -608,7 +884,411 @@ async function handleSubmit() {
           </div>
         </div>
 
-        <div v-if="mode === 'create'" class="space-y-3">
+        <!-- Web Dev (GitHub Repo) Setup Form -->
+        <template v-if="mode === 'create' && runnerMode === 'web-repo'">
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-300">Course ID *</label>
+              <input
+                v-model="webCourseId"
+                type="text"
+                placeholder="e.g. 953214-2569"
+                class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+                required
+              />
+            </div>
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-300">Lab Keyword</label>
+              <input
+                v-model="webLabKeyword"
+                type="text"
+                placeholder="e.g. lab03 or week3"
+                class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-300">Min Commits</label>
+              <input
+                v-model.number="webMinCommits"
+                type="number"
+                min="0"
+                class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-300">Lab Start Date (24h)</label>
+              <DeadlinePicker v-model="webLabStartDate" compact direction="past" />
+            </div>
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-300">Late Deadline (24h)</label>
+              <DeadlinePicker v-model="webLateDeadline" compact />
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-300">Preview Command</label>
+              <input
+                v-model="webPreviewCommand"
+                type="text"
+                placeholder="npm start"
+                class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+              />
+            </div>
+            <label class="flex cursor-pointer items-center gap-2 self-end pb-2 text-xs text-slate-300">
+              <input
+                v-model="webAutoCleanupNodeModules"
+                type="checkbox"
+                class="h-4 w-4 rounded border-slate-600 bg-slate-950 accent-indigo-500"
+              />
+              Auto-delete <code>node_modules</code> when student is checked
+            </label>
+          </div>
+
+          <!-- Web Repo Ingestion Source -->
+          <div class="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-xs font-semibold text-slate-200">Repository Roster Source *</span>
+              <div class="inline-flex flex-wrap rounded-md border border-slate-700 bg-slate-900 p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  data-testid="web-source-tab-canvas"
+                  class="inline-flex items-center gap-1 rounded px-2.5 py-1 font-medium"
+                  :class="webSourceMode === 'canvas' ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'"
+                  @click="
+                    webSourceMode = 'canvas';
+                    if (hasSavedCanvasToken && canvasBaseUrl.trim() && canvasCourses.length === 0) void loadCanvasCoursesList();
+                  "
+                >
+                  <CloudDownload class="h-3 w-3" />
+                  Mango API
+                </button>
+                <button
+                  type="button"
+                  class="rounded px-2.5 py-1 font-medium"
+                  :class="webSourceMode === 'zip' ? 'bg-indigo-500 text-white' : 'text-slate-400 hover:text-slate-200'"
+                  @click="webSourceMode = 'zip'"
+                >
+                  Mango submission.zip
+                </button>
+                <button
+                  type="button"
+                  class="rounded px-2.5 py-1 font-medium"
+                  :class="webSourceMode === 'csv' ? 'bg-indigo-500 text-white' : 'text-slate-400 hover:text-slate-200'"
+                  @click="webSourceMode = 'csv'"
+                >
+                  CSV Roster
+                </button>
+                <button
+                  type="button"
+                  class="rounded px-2.5 py-1 font-medium"
+                  :class="webSourceMode === 'reuse' ? 'bg-indigo-500 text-white' : 'text-slate-400 hover:text-slate-200'"
+                  @click="webSourceMode = 'reuse'; loadSavedCourseRosters()"
+                >
+                  Reuse Course Roster
+                </button>
+              </div>
+            </div>
+
+            <!-- Web Dev Mango API Pull Panel -->
+            <div v-if="webSourceMode === 'canvas'" class="space-y-2.5 rounded-lg border border-amber-500/30 bg-slate-950/90 p-3">
+              <div class="flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-950/25 px-3 py-2 text-[11px] text-emerald-200">
+                <ShieldCheck class="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                <div class="space-y-0.5">
+                  <span
+                    data-testid="canvas-readonly-badge"
+                    class="inline-flex items-center rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300"
+                  >
+                    Read-Only (GET only)
+                  </span>
+                  <p class="leading-relaxed text-emerald-200/80">
+                    TA-GHS only reads courses, assignments, and submissions from Mango Canvas. It never writes grades, comments, or changes back to Canvas.
+                  </p>
+                </div>
+              </div>
+
+              <div v-if="!hasSavedCanvasToken" class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-950/20 px-3 py-2 text-[11px] text-amber-200">
+                <span>No saved Mango Canvas access token yet.</span>
+                <button
+                  type="button"
+                  class="rounded-md border border-amber-500/40 bg-amber-500/20 px-2.5 py-1 font-medium text-amber-200 hover:bg-amber-500/30"
+                  @click="emit('open-canvas-settings')"
+                >
+                  Open Mango Canvas Settings
+                </button>
+              </div>
+
+              <div v-else class="space-y-2.5">
+                <div class="space-y-1">
+                  <label class="block text-[11px] font-medium text-slate-300">
+                    Mango Canvas Host URL
+                  </label>
+                  <div class="flex gap-2">
+                    <input
+                      v-model="canvasBaseUrl"
+                      type="url"
+                      placeholder="https://mango-cmu.instructure.com"
+                      class="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      class="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-amber-300 hover:bg-slate-700 disabled:opacity-50"
+                      :disabled="loadingCourses || !canvasBaseUrl.trim()"
+                      @click="loadCanvasCoursesList"
+                    >
+                      <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': loadingCourses }" />
+                      {{ loadingCourses ? 'Loading...' : 'Load Courses' }}
+                    </button>
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <div>
+                    <label class="mb-1 block text-[11px] font-medium text-slate-300">Course</label>
+                    <select
+                      :value="selectedCourseId"
+                      class="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-amber-500 focus:outline-none"
+                      @change="onCourseSelected"
+                    >
+                      <option value="">
+                        {{
+                          loadingCourses
+                            ? 'Loading courses...'
+                            : canvasCourses.length === 0
+                            ? 'Enter host & click Load Courses...'
+                            : 'Select course...'
+                        }}
+                      </option>
+                      <option v-for="c in canvasCourses" :key="c.id" :value="c.id">
+                        {{ formatCanvasCourseLabel(c) }}
+                      </option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label class="mb-1 block text-[11px] font-medium text-slate-300">
+                      Assignment (auto-fills Name, Due, Max)
+                    </label>
+                    <select
+                      :value="selectedCanvasAssignmentId"
+                      class="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 focus:border-amber-500 focus:outline-none disabled:opacity-50"
+                      :disabled="!selectedCourseId || loadingAssignments"
+                      @change="onCanvasAssignmentSelected"
+                    >
+                      <option value="">
+                        {{ loadingAssignments ? 'Loading assignments...' : 'Select assignment...' }}
+                      </option>
+                      <option v-for="a in canvasAssignments" :key="a.id" :value="a.id">
+                        {{ a.name }}
+                      </option>
+                    </select>
+                  </div>
+                </div>
+
+                <p v-if="pickerNotice" class="text-[11px] text-rose-300">{{ pickerNotice }}</p>
+
+                <!-- Preview Summary & Multi-Link Resolver -->
+                <div v-if="loadingWebCanvasPreview" class="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-2 text-[11px] text-slate-300">
+                  <Loader2 class="h-3.5 w-3.5 animate-spin text-amber-400" />
+                  Scanning submissions for GitHub repository links...
+                </div>
+
+                <p v-else-if="webCanvasPreviewError" class="rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-2 text-[11px] text-rose-300">
+                  {{ webCanvasPreviewError }}
+                </p>
+
+                <div v-else-if="webCanvasPreview" class="space-y-2 rounded-lg border border-slate-800 bg-slate-900/60 p-2.5">
+                  <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span class="font-medium text-slate-200">
+                      {{ webCanvasPreview.summary.singleRepo }} single repo •
+                      <span :class="webCanvasPreview.summary.multipleLinks > 0 ? 'text-amber-300 font-semibold' : 'text-slate-400'">
+                        {{ webCanvasPreview.summary.multipleLinks }} multiple links
+                      </span>
+                      •
+                      <span :class="(webCanvasPreview.summary.missingUrl + webCanvasPreview.summary.unsubmitted) > 0 ? 'text-rose-300' : 'text-slate-400'">
+                        {{ webCanvasPreview.summary.missingUrl + webCanvasPreview.summary.unsubmitted }} missing
+                      </span>
+                    </span>
+                    <div class="flex items-center gap-2">
+                      <button
+                        type="button"
+                        class="text-[11px] text-amber-300 hover:underline"
+                        @click="loadWebCanvasPreview"
+                      >
+                        Refresh
+                      </button>
+                      <button
+                        type="button"
+                        class="text-[11px] text-indigo-300 hover:underline"
+                        @click="webPreviewExpanded = !webPreviewExpanded"
+                      >
+                        {{ webPreviewExpanded ? 'Hide list' : 'Show list' }}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div v-if="webPreviewExpanded" class="max-h-56 space-y-1.5 overflow-y-auto pr-1">
+                    <div
+                      v-for="stu in webCanvasPreview.students"
+                      :key="stu.studentId"
+                      class="rounded border border-slate-800 bg-slate-950/80 px-2.5 py-2 text-[11px]"
+                    >
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="min-w-0">
+                          <span class="font-mono text-slate-300">{{ stu.studentId }}</span>
+                          <span class="ml-1.5 text-slate-100">{{ stu.studentName }}</span>
+                        </div>
+                        <span
+                          class="rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold"
+                          :class="{
+                            'bg-emerald-500/15 text-emerald-300': stu.status === 'SINGLE_REPO',
+                            'bg-amber-500/20 text-amber-300': stu.status === 'MULTIPLE_LINKS',
+                            'bg-rose-500/15 text-rose-300': stu.status === 'MISSING_URL' || stu.status === 'UNSUBMITTED',
+                          }"
+                        >
+                          {{ stu.status }}
+                        </span>
+                      </div>
+
+                      <div v-if="stu.hasMultipleRepoLinks" class="mt-1.5">
+                        <select
+                          :value="webRepoOverrides[stu.studentId] ?? stu.selectedRepoUrl ?? ''"
+                          class="w-full rounded border border-amber-500/40 bg-slate-900 px-2 py-1 font-mono text-[11px] text-slate-100 focus:border-amber-400 focus:outline-none"
+                          @change="setWebRepoOverride(stu.studentId, ($event.target as HTMLSelectElement).value)"
+                        >
+                          <option v-for="cand in stu.candidateRepoUrls" :key="cand.repoUrl" :value="cand.repoUrl">
+                            {{ cand.repoUrl }} ({{ cand.source }}{{ cand.subfolderHint ? ` • ${cand.subfolderHint}` : '' }})
+                          </option>
+                        </select>
+                      </div>
+                      <div v-else-if="stu.selectedRepoUrl" class="mt-1 truncate font-mono text-[10px] text-slate-400">
+                        {{ stu.selectedRepoUrl }}
+                      </div>
+                      <div v-if="stu.otherLinks.length > 0" class="mt-1 truncate text-[10px] text-slate-500">
+                        Other links: {{ stu.otherLinks.join(', ') }}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <label
+              v-else-if="webSourceMode === 'zip'"
+              class="flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-slate-600 bg-slate-900/70 px-3 py-2 text-xs text-slate-300 hover:border-indigo-400"
+            >
+              <FileArchive class="h-4 w-4 text-indigo-400" />
+              <span>{{ webSubmissionZip ? webSubmissionZip.name : 'Choose Mango Canvas submission.zip (.html / .txt URL files)...' }}</span>
+              <input type="file" accept=".zip" class="hidden" @change="onWebZipSelected" />
+            </label>
+
+            <label
+              v-else-if="webSourceMode === 'csv'"
+              class="flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-slate-600 bg-slate-900/70 px-3 py-2 text-xs text-slate-300 hover:border-indigo-400"
+            >
+              <FileSpreadsheet class="h-4 w-4 text-emerald-400" />
+              <span>{{ webRosterCsv ? webRosterCsv.name : 'Choose CSV (studentId,studentName,repoUrl)...' }}</span>
+              <input type="file" accept=".csv,text/csv" class="hidden" @change="onWebCsvSelected" />
+            </label>
+
+            <select
+              v-else
+              v-model="webReuseCourseId"
+              class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-100"
+            >
+              <option value="">Select saved course roster...</option>
+              <option v-for="c in savedCourseRosters" :key="c.courseId" :value="c.courseId">
+                {{ c.courseId }} ({{ c.repoCount }} student repos)
+              </option>
+            </select>
+          </div>
+
+          <!-- Pipeline Commands -->
+          <div class="space-y-2 rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold text-slate-200">NPM Pipeline Commands</span>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-amber-300 hover:bg-slate-800"
+                @click="addWebScriptStep"
+              >
+                <Plus class="h-3 w-3" />
+                Add Step
+              </button>
+            </div>
+            <div v-for="(step, idx) in webPipelineCommands" :key="step.id" class="flex items-center gap-2">
+              <input
+                v-model="step.label"
+                placeholder="Label"
+                class="w-28 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100"
+              />
+              <input
+                v-model="step.command"
+                placeholder="npm run test"
+                class="min-w-0 flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-xs text-slate-100"
+              />
+              <input
+                v-model.number="step.timeoutMs"
+                type="number"
+                min="1000"
+                step="1000"
+                class="w-24 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-xs text-slate-100"
+                title="Timeout (ms)"
+              />
+              <button
+                type="button"
+                class="rounded p-1 text-slate-500 hover:bg-rose-500/15 hover:text-rose-300"
+                @click="removeWebScriptStep(idx)"
+              >
+                <Trash2 class="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <!-- Rubric Builder -->
+          <div class="space-y-2 rounded-xl border border-indigo-500/30 bg-indigo-950/15 p-3.5">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold text-indigo-200">
+                Editable Rubric (Total: {{ webRubricTotal }} pts)
+              </span>
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/15 px-2 py-0.5 text-[11px] text-indigo-200 hover:bg-indigo-500/25"
+                @click="addRubricCriterion"
+              >
+                <Plus class="h-3 w-3" />
+                Add Criterion
+              </button>
+            </div>
+            <div v-for="(crit, idx) in webRubric" :key="crit.id" class="flex items-center gap-2">
+              <input
+                v-model="crit.label"
+                placeholder="Criterion label"
+                class="min-w-0 flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100"
+              />
+              <input
+                v-model.number="crit.maxScore"
+                type="number"
+                min="0.5"
+                step="0.5"
+                class="w-20 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-xs text-slate-100"
+                title="Max Score"
+              />
+              <button
+                type="button"
+                class="rounded p-1 text-slate-500 hover:bg-rose-500/15 hover:text-rose-300"
+                @click="removeRubricCriterion(idx)"
+              >
+                <Trash2 class="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        </template>
+
+        <div v-else-if="mode === 'create'" class="space-y-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <label class="text-xs font-medium text-slate-300">
               Submission Source *
@@ -662,6 +1342,21 @@ async function handleSubmit() {
             v-if="submissionMode === 'canvas'"
             class="space-y-3 rounded-xl border border-amber-500/30 bg-slate-950/80 p-3.5"
           >
+            <div class="flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-950/25 px-3 py-2 text-[11px] text-emerald-200">
+              <ShieldCheck class="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+              <div class="space-y-0.5">
+                <span
+                  data-testid="canvas-readonly-badge"
+                  class="inline-flex items-center rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300"
+                >
+                  Read-Only (GET only)
+                </span>
+                <p class="leading-relaxed text-emerald-200/80">
+                  TA-GHS only reads courses, assignments, and submissions from Mango Canvas. It never writes grades, comments, or changes back to Canvas.
+                </p>
+              </div>
+            </div>
+
             <div v-if="hasSavedCanvasToken" class="space-y-2.5">
               <div class="space-y-1">
                 <label class="block text-[11px] font-medium text-slate-300">
@@ -862,7 +1557,7 @@ async function handleSubmit() {
           </div>
         </div>
 
-        <template v-if="assignmentType === 'coding'">
+        <template v-if="runnerMode === 'java-cli' && assignmentType === 'coding'">
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
               <label class="mb-1 block text-xs font-medium text-slate-300">
@@ -975,7 +1670,7 @@ async function handleSubmit() {
 
         <!-- Written / Handwriting Answer Key -->
         <div
-          v-else
+          v-else-if="runnerMode === 'java-cli' && assignmentType === 'written'"
           class="space-y-3 rounded-xl border border-indigo-500/30 bg-indigo-950/15 p-3.5"
         >
           <div>

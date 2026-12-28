@@ -40,6 +40,7 @@ import {
   getAnswerKeyDir,
   getAssignmentDir,
   getCanvasTokenStatus,
+  getCourseStudentRepoDir,
   getReferenceCsvPath,
   getStudentRawDir,
   getStudentSandboxDir,
@@ -61,10 +62,21 @@ import type {
   AssignmentConfig,
   AssignmentType,
   CanvasSyncSummary,
+  ExplanationStatus,
   LatePenaltyTier,
   StudentSubmission,
   SubmissionStatus,
 } from './types.js';
+import { createWebRouter } from './web/routes.js';
+import { cleanupStudentNodeModules } from './web/storageManager.js';
+import { registerPreviewShutdownHooks } from './web/webRunner.js';
+
+const VALID_EXPLANATION_STATUSES = new Set<ExplanationStatus>([
+  'PENDING',
+  'EXPLAINED',
+  'ABSENT_GRACE',
+  'MISSED_ZERO',
+]);
 
 const VALID_LATE_TIERS = new Set<LatePenaltyTier>(['NONE', 'WEEK_1', 'OVER_WEEK_1']);
 
@@ -322,7 +334,11 @@ async function buildAppState(
   const grades = await loadAndEnforceGrades(targetId);
   const students = sortStudents(grades);
 
-  if (assignment && assignment.assignmentType !== 'written') {
+  if (
+    assignment &&
+    assignment.assignmentType !== 'written' &&
+    assignment.runnerType !== 'web-repo'
+  ) {
     for (const student of students) {
       const exec = student.execution;
       if (!exec || !exec.compileSuccess || exec.cleanStdout !== undefined) {
@@ -676,7 +692,11 @@ app.patch('/api/assignments/:id', async (req: Request, res: Response) => {
     await writeAssignment(assignment);
 
     const grades = await loadAndEnforceGrades(id);
-    if (body.rerunAll === true && assignment.assignmentType !== 'written') {
+    if (
+      body.rerunAll === true &&
+      assignment.assignmentType !== 'written' &&
+      assignment.runnerType !== 'web-repo'
+    ) {
       const runnable = Object.values(grades).filter(
         (s) => s.status !== 'FIXING' && s.status !== 'ZERO_LATE' && s.status !== 'MISSING'
       );
@@ -756,7 +776,7 @@ app.post('/api/assignments/:id/rerun-all', async (req: Request, res: Response) =
       return;
     }
     const grades = await loadAndEnforceGrades(id);
-    if (assignment.assignmentType !== 'written') {
+    if (assignment.assignmentType !== 'written' && assignment.runnerType !== 'web-repo') {
       const runnable = Object.values(grades).filter(
         (s) => s.status !== 'FIXING' && s.status !== 'ZERO_LATE' && s.status !== 'MISSING'
       );
@@ -1662,9 +1682,12 @@ app.patch('/api/students/:id/grade', async (req: Request, res: Response) => {
       comment?: string;
       canvasSubmitted?: boolean;
       latePenaltyTier?: LatePenaltyTier;
+      rubricScores?: Record<string, number | null>;
+      explanationStatus?: ExplanationStatus;
+      excelChecked?: boolean;
     };
 
-    const outcome = await mutateGrades<GradeRouteOutcome>(assignmentId, (grades) => {
+    const outcome = await mutateGrades<GradeRouteOutcome>(assignmentId, async (grades) => {
       const student = grades[studentId];
       if (!student) {
         return { result: { errorStatus: 404, error: 'Student or assignment not found.' }, save: false };
@@ -1724,6 +1747,67 @@ app.patch('/api/students/:id/grade', async (req: Request, res: Response) => {
 
       if (typeof body.canvasSubmitted === 'boolean') {
         student.canvasSubmitted = body.canvasSubmitted;
+        if (student.webEval) {
+          student.webEval.canvasSubmitted = body.canvasSubmitted;
+        }
+      }
+
+      if (student.webEval) {
+        if (body.rubricScores && typeof body.rubricScores === 'object') {
+          const nextScores: Record<string, number | null> = {
+            ...student.webEval.rubricScores,
+          };
+          for (const [critId, val] of Object.entries(body.rubricScores)) {
+            if (val === null || val === undefined) {
+              nextScores[critId] = null;
+            } else {
+              const num = Number(val);
+              if (Number.isFinite(num) && num >= 0) {
+                nextScores[critId] = num;
+              }
+            }
+          }
+          student.webEval.rubricScores = nextScores;
+          if (body.score === undefined) {
+            const values = Object.values(nextScores).filter(
+              (v): v is number => typeof v === 'number' && Number.isFinite(v)
+            );
+            student.score =
+              values.length > 0
+                ? Math.min(
+                    assignment.maxScore,
+                    Math.round(values.reduce((acc, v) => acc + v, 0) * 100) / 100
+                  )
+                : null;
+          }
+        }
+        if (
+          body.explanationStatus !== undefined &&
+          VALID_EXPLANATION_STATUSES.has(body.explanationStatus)
+        ) {
+          student.webEval.explanationStatus = body.explanationStatus;
+        }
+        if (typeof body.excelChecked === 'boolean') {
+          student.webEval.excelChecked = body.excelChecked;
+        }
+
+        const shouldAutoCleanup =
+          assignment.webConfig?.autoCleanupNodeModules &&
+          (body.canvasSubmitted === true || body.excelChecked === true) &&
+          student.webEval.canvasSubmitted &&
+          student.webEval.excelChecked;
+        const shouldAutoCleanupOnCanvas =
+          assignment.webConfig?.autoCleanupNodeModules &&
+          body.canvasSubmitted === true &&
+          student.webEval.nodeModulesInstalled;
+        if (shouldAutoCleanup || shouldAutoCleanupOnCanvas) {
+          const repoPath = getCourseStudentRepoDir(
+            assignment.webConfig!.courseId,
+            student.studentId
+          );
+          await cleanupStudentNodeModules(repoPath, student.webEval.selectedSubfolder);
+          student.webEval.nodeModulesInstalled = false;
+        }
       }
 
       if (student.status === 'PENDING') {
@@ -1809,7 +1893,10 @@ app.use('/files/students/:studentId', async (req: Request, res: Response) => {
   });
 });
 
+app.use(createWebRouter(buildAppState));
+
 async function start() {
+  registerPreviewShutdownHooks();
   await ensureWorkspaceRoot();
   const summaries = await listAssignmentSummaries();
   console.log(

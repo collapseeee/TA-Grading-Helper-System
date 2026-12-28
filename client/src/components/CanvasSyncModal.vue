@@ -247,10 +247,21 @@ async function handleSync() {
         <!-- Security Notice -->
         <div class="flex items-start gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-950/30 px-3.5 py-2.5 text-xs text-emerald-200">
           <ShieldCheck class="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
-          <div class="space-y-0.5">
-            <p class="font-semibold text-emerald-300">Strictly Read-Only &amp; Local Storage Only</p>
-            <p class="text-[11px] leading-relaxed text-emerald-200/80">
-              Only read-only <code class="font-mono text-emerald-300">GET</code> requests are sent over HTTPS directly to Mango Canvas. Saving stores your token locally inside gitignored <code class="font-mono text-emerald-300">workspace/canvas-credentials.json</code> (never inside assignment files, git, or browser storage), and you can remove it anytime.
+          <div class="space-y-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <p class="font-semibold text-emerald-300">Strictly Read-Only &amp; Local Storage Only</p>
+              <span
+                data-testid="canvas-readonly-badge"
+                class="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300"
+              >
+                Read-Only (GET only)
+              </span>
+            </div>
+            <p class="text-[11px] leading-relaxed text-emerald-200/85">
+              TA-GHS only reads courses, assignments, and submissions from Mango Canvas. It never writes grades, comments, or changes back to Canvas.
+            </p>
+            <p class="text-[11px] leading-relaxed text-emerald-200/70">
+              Saving stores your token locally inside gitignored <code class="font-mono text-emerald-300">workspace/canvas-credentials.json</code> (never inside assignment files, git, or browser storage), and you can remove it anytime.
             </p>
           </div>
         </div>

@@ -5,7 +5,13 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { parseCanvasAssignmentUrl, parseNextLinkHeader } from '../canvasSync.js';
+import {
+  assertReadOnlyGetRequest,
+  CANVAS_READ_ONLY_ERROR,
+  CanvasSyncError,
+  parseCanvasAssignmentUrl,
+  parseNextLinkHeader,
+} from '../canvasSync.js';
 import { app } from '../index.js';
 import type { AppStatePayload, CanvasSyncSummary, CanvasTokenStatus } from '../types.js';
 
@@ -391,4 +397,20 @@ describe('Mango Canvas API submission timestamp sync', () => {
     );
     expect(afterDelRes.status).toBe(400);
   }, 30_000);
+
+  it('enforces read-only GET-only guardrail on outbound Canvas requests', () => {
+    expect(() => assertReadOnlyGetRequest({ method: 'GET' })).not.toThrow();
+
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+      expect(() => assertReadOnlyGetRequest({ method })).toThrowError(CanvasSyncError);
+      expect(() => assertReadOnlyGetRequest({ method })).toThrow(CANVAS_READ_ONLY_ERROR);
+    }
+
+    expect(() =>
+      assertReadOnlyGetRequest({ method: 'GET', body: JSON.stringify({ score: 10 }) })
+    ).toThrowError(CanvasSyncError);
+    expect(() =>
+      assertReadOnlyGetRequest({ method: 'GET', body: JSON.stringify({ score: 10 }) })
+    ).toThrow('Canvas client is strictly read-only: only GET requests are allowed.');
+  });
 });
