@@ -26,6 +26,7 @@ import CanvasSyncModal from './components/CanvasSyncModal.vue';
 import GradingWorkspace from './components/GradingWorkspace.vue';
 import LandingPage from './components/LandingPage.vue';
 import SetupUploadModal from './components/SetupUploadModal.vue';
+import WebGradingWorkspace from './components/WebGradingWorkspace.vue';
 import type {
   AppStatePayload,
   AssignmentSummary,
@@ -52,6 +53,7 @@ const triageFocusStudentId = ref<string | null>(null);
 const setupModalOpen = ref(false);
 const setupModalMode = ref<'create' | 'edit'>('create');
 const canvasSyncModalOpen = ref(false);
+const forceGlobalCanvasModal = ref(false);
 const canvasSyncWarning = ref('');
 const canvasTokenStatus = computed<CanvasTokenStatus>(
   () =>
@@ -204,6 +206,19 @@ function requestDeleteSummary(item: AssignmentSummary) {
   deleteTarget.value = { id: item.id, name: item.name };
 }
 
+function handleAssignmentNoteUpdated(summary: AssignmentSummary) {
+  state.value.assignments = state.value.assignments.map((a) =>
+    a.id === summary.id ? summary : a
+  );
+  if (state.value.assignment && state.value.assignment.id === summary.id) {
+    state.value.assignment = {
+      ...state.value.assignment,
+      note: summary.note,
+      updatedAt: summary.updatedAt,
+    };
+  }
+}
+
 async function handleConfirmDelete() {
   if (!deleteTarget.value) return;
   const targetId = deleteTarget.value.id;
@@ -259,6 +274,16 @@ function closeTriage(studentId?: string) {
     selectedStudentId.value = studentId;
   }
   viewMode.value = 'workspace';
+}
+
+function openGlobalCanvasSettings() {
+  forceGlobalCanvasModal.value = true;
+  canvasSyncModalOpen.value = true;
+}
+
+function closeCanvasSyncModal() {
+  canvasSyncModalOpen.value = false;
+  forceGlobalCanvasModal.value = false;
 }
 
 function handleTokenUpdated(status: CanvasTokenStatus) {
@@ -455,6 +480,7 @@ onMounted(loadInitialState);
         viewMode !== 'landing' &&
         state.assignment &&
         !isWrittenAssignment &&
+        state.assignment.runnerType !== 'web-repo' &&
         (counts.compileError > 0 || counts.fixing > 0)
       "
       class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs"
@@ -535,11 +561,21 @@ onMounted(loadInitialState);
       @open-assignment="openAssignmentById"
       @create-assignment="openCreateModal"
       @delete-assignment="requestDeleteSummary"
+      @note-updated="handleAssignmentNoteUpdated"
     />
 
     <template v-else-if="state.assignment">
+      <WebGradingWorkspace
+        v-if="state.assignment.runnerType === 'web-repo'"
+        :assignment="state.assignment"
+        :students="state.students"
+        :selected-student-id="selectedStudentId"
+        @update:selected-student-id="selectedStudentId = $event"
+        @student-updated="handleStudentUpdated"
+        @state-updated="applyAppState"
+      />
       <CompileTriageView
-        v-if="viewMode === 'triage'"
+        v-else-if="viewMode === 'triage'"
         :assignment-id="state.assignment.id"
         :students="state.students"
         :initial-student-id="triageFocusStudentId"
@@ -566,6 +602,7 @@ onMounted(loadInitialState);
       @open-assignment="openAssignmentById"
       @create-assignment="openCreateModal"
       @delete-assignment="requestDeleteSummary"
+      @note-updated="handleAssignmentNoteUpdated"
     />
 
     <!-- Setup / Edit Modal -->
@@ -577,14 +614,15 @@ onMounted(loadInitialState);
       :saved-canvas-base-url="canvasTokenStatus.canvasBaseUrl"
       @close="setupModalOpen = false"
       @completed="handleSetupCompleted"
+      @open-canvas-settings="openGlobalCanvasSettings"
     />
 
     <!-- Canvas Sync / Global Token Modal -->
     <CanvasSyncModal
       :open="canvasSyncModalOpen"
-      :assignment="viewMode === 'landing' ? null : state.assignment"
+      :assignment="forceGlobalCanvasModal || viewMode === 'landing' ? null : state.assignment"
       :token-status="canvasTokenStatus"
-      @close="canvasSyncModalOpen = false"
+      @close="closeCanvasSyncModal"
       @token-updated="handleTokenUpdated"
       @synced="applyAppState($event.state)"
     />

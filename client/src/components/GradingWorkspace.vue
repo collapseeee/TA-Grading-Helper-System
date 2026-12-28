@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { diffLines } from 'diff';
 import Prism from 'prismjs';
 import 'prismjs/components/prism-java';
 import {
+  AlertCircle,
   AlertTriangle,
   Calendar,
   Check,
@@ -18,15 +19,20 @@ import {
   Loader2,
   Pencil,
   Play,
+  RefreshCw,
   RotateCcw,
   Save,
   SlidersHorizontal,
+  Terminal,
+  UserX,
   X,
 } from 'lucide-vue-next';
 import {
+  fetchStudentCanvasSubmission,
   fetchStudentSource,
   getStudentFileUrl,
   markStudentFixing,
+  renameStudentFile,
   rerunStudent,
   saveStudentSource,
   updateStudentGrade,
@@ -45,6 +51,11 @@ import {
 } from '../utils/late';
 import { getStatusMeta } from '../utils/status';
 import { formatDateTime24, getTodayBeforeMidnightIso } from '../utils/deadline';
+import {
+  separatePromptsFromOutputClient,
+  splitStdinLines,
+} from '../utils/interactiveOutput';
+import { assembleStudentJavaCode, copyTextToClipboard } from '../utils/copyCode';
 import DeadlinePicker from './DeadlinePicker.vue';
 import StudentSidebar from './StudentSidebar.vue';
 import WrittenViewer from './WrittenViewer.vue';
@@ -73,6 +84,68 @@ function isVerifiedSubmittedAt(student: StudentSubmission): boolean {
 const searchQuery = ref('');
 const activeFilter = ref<SidebarFilter>('all');
 
+const isCanvasLinked = computed(() =>
+  Boolean(
+    (props.assignment.canvasCourseId && props.assignment.canvasAssignmentId) ||
+      props.assignment.canvasAssignmentUrl
+  )
+);
+const fetchingCanvasSub = ref(false);
+const fetchCanvasNotice = ref<{
+  kind: 'found' | 'not-found' | 'warning' | 'error';
+  text: string;
+} | null>(null);
+
+async function handleFetchStudentSubmission() {
+  const student = currentStudent.value;
+  if (!student || !isCanvasLinked.value || fetchingCanvasSub.value) return;
+  fetchingCanvasSub.value = true;
+  fetchCanvasNotice.value = null;
+  try {
+    const res = await fetchStudentCanvasSubmission(
+      props.assignment.id,
+      student.studentId
+    );
+    if (!res.found || !res.student) {
+      fetchCanvasNotice.value = {
+        kind: 'not-found',
+        text: 'Not found — student has not submitted on Mango Canvas yet.',
+      };
+      return;
+    }
+
+    emit('student-updated', res.student);
+    if (res.missingRepoUrl) {
+      fetchCanvasNotice.value = {
+        kind: 'warning',
+        text:
+          res.message ||
+          'Submission found on Mango, but no GitHub repository URL was detected.',
+      };
+    } else {
+      fetchCanvasNotice.value = {
+        kind: 'found',
+        text: res.student.isCanvasLate
+          ? 'Late submission fetched from Mango Canvas.'
+          : 'Submission fetched from Mango Canvas.',
+      };
+    }
+
+    if (!isWrittenAssignment.value && res.student.javaFiles.length > 0) {
+      const first = res.student.javaFiles[0];
+      activeArtifactTab.value = `java:${first}`;
+      await loadJavaFile(res.student.studentId, first);
+    }
+  } catch (err) {
+    fetchCanvasNotice.value = {
+      kind: 'error',
+      text: (err as Error).message,
+    };
+  } finally {
+    fetchingCanvasSub.value = false;
+  }
+}
+
 const currentStudent = computed(
   () =>
     props.students.find((s) => s.studentId === props.selectedStudentId) ??
@@ -94,8 +167,56 @@ const rerunning = ref(false);
 // Warnings collapsible
 const showStderrBanner = ref(true);
 
+// Output diff view mode ('clean' strips repeated interactive stdin prompts)
+const stdoutViewMode = ref<'clean' | 'raw'>('clean');
+
+const effectiveStudentStdin = computed(
+  () => currentStudent.value?.customStdin ?? props.assignment.stdinInput ?? ''
+);
+
+const isPromptStrippingActive = computed(
+  () =>
+    effectiveStudentStdin.value.trim().length > 0 &&
+    props.assignment.stripInteractivePrompts !== false
+);
+
+const resolvedExecutionOutputs = computed(() => {
+  const exec = currentStudent.value?.execution;
+  if (!exec) {
+    return { rawStdout: '', cleanStdout: '', interactiveTranscript: '' };
+  }
+  const stdin = effectiveStudentStdin.value;
+  if (exec.cleanStdout !== undefined) {
+    return {
+      rawStdout: exec.rawStdout ?? exec.stdout,
+      cleanStdout: exec.cleanStdout,
+      interactiveTranscript: exec.interactiveTranscript ?? '',
+    };
+  }
+  if (stdin.trim().length > 0) {
+    return separatePromptsFromOutputClient(exec.stdout, stdin);
+  }
+  return {
+    rawStdout: exec.rawStdout ?? exec.stdout,
+    cleanStdout: exec.stdout,
+    interactiveTranscript: exec.interactiveTranscript ?? '',
+  };
+});
+
+const showStdoutModeToggle = computed(
+  () =>
+    isPromptStrippingActive.value ||
+    Boolean(resolvedExecutionOutputs.value.interactiveTranscript)
+);
+
+const stdinLinesDisplay = computed(() => splitStdinLines(effectiveStudentStdin.value));
+
 // Artifact tabs
-type ArtifactTab = { kind: 'java'; path: string } | { kind: 'screenshots' } | { kind: 'csvs' };
+type ArtifactTab =
+  | { kind: 'java'; path: string }
+  | { kind: 'screenshots' }
+  | { kind: 'csvs' }
+  | { kind: 'transcript' };
 const activeArtifactTab = ref<string>('');
 const sourceCache = ref<Record<string, string>>({});
 const loadingSource = ref(false);
@@ -103,7 +224,26 @@ const editingSource = ref(false);
 const draftSource = ref('');
 const savingSource = ref(false);
 const zoomedImageUrl = ref<string | null>(null);
+const renamingFile = ref<string | null>(null);
+const renameDraft = ref('');
+const renamingInProgress = ref(false);
+const renameError = ref('');
+const renameInputRef = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
+const copyCodeState = ref<'idle' | 'loading' | 'success' | 'error'>('idle');
+const copyCodeSummary = ref('');
+let copyCodeResetTimer: ReturnType<typeof setTimeout> | null = null;
+let copyCodeRunToken = 0;
 let sourceLoadToken = 0;
+
+function resetCopyCodeState() {
+  copyCodeRunToken++;
+  if (copyCodeResetTimer !== null) {
+    clearTimeout(copyCodeResetTimer);
+    copyCodeResetTimer = null;
+  }
+  copyCodeState.value = 'idle';
+  copyCodeSummary.value = '';
+}
 let lastLoadedStudentId: string | null = null;
 
 // Grading dock state
@@ -146,6 +286,12 @@ const artifactTabs = computed<ArtifactTab[]>(() => {
   if (s.csvFiles.length > 0 || props.assignment.hasReferenceCsv) {
     tabs.push({ kind: 'csvs' });
   }
+  if (
+    effectiveStudentStdin.value.length > 0 ||
+    Boolean(resolvedExecutionOutputs.value.interactiveTranscript)
+  ) {
+    tabs.push({ kind: 'transcript' });
+  }
   return tabs;
 });
 
@@ -168,9 +314,11 @@ interface DiffSideLine {
 }
 
 const sideBySideDiff = computed(() => {
-  const s = currentStudent.value;
   const expectedRaw = props.assignment.expectedOutput ?? '';
-  const actualRaw = s?.execution?.stdout ?? '';
+  const useClean = stdoutViewMode.value === 'clean' && isPromptStrippingActive.value;
+  const actualRaw = useClean
+    ? resolvedExecutionOutputs.value.cleanStdout
+    : resolvedExecutionOutputs.value.rawStdout;
 
   const expected = normalizeText(expectedRaw, props.assignment.normalizeWhitespace);
   const actual = normalizeText(actualRaw, props.assignment.normalizeWhitespace);
@@ -284,6 +432,10 @@ watch(
       loadingSource.value = false;
       gradeFeedback.value = '';
       editingSource.value = false;
+      renamingFile.value = null;
+      renameError.value = '';
+      fetchCanvasNotice.value = null;
+      resetCopyCodeState();
       sourceCache.value = {};
 
       if (!isWrittenAssignment.value && student.javaFiles.length > 0) {
@@ -306,7 +458,10 @@ watch(
       currentTab.startsWith('java:') && student.javaFiles.includes(currentTab.slice(5));
     const isValidSpecial =
       currentTab === 'screenshots' ||
-      (currentTab === 'csvs' && (student.csvFiles.length > 0 || props.assignment.hasReferenceCsv));
+      (currentTab === 'csvs' && (student.csvFiles.length > 0 || props.assignment.hasReferenceCsv)) ||
+      (currentTab === 'transcript' &&
+        (effectiveStudentStdin.value.length > 0 ||
+          Boolean(resolvedExecutionOutputs.value.interactiveTranscript)));
 
     if (!isValidJava && !isValidSpecial) {
       if (student.javaFiles.length > 0) {
@@ -361,6 +516,7 @@ async function loadJavaFile(studentId: string, relPath: string) {
 
 async function selectTab(tabId: string) {
   editingSource.value = false;
+  renameError.value = '';
   activeArtifactTab.value = tabId;
   if (tabId.startsWith('java:') && currentStudent.value) {
     const relPath = tabId.slice(5);
@@ -369,11 +525,144 @@ async function selectTab(tabId: string) {
   }
 }
 
+function getBaseFileName(relPath: string): string {
+  const parts = relPath.replace(/\\/g, '/').split('/');
+  return parts[parts.length - 1] || relPath;
+}
+
+async function startRenameFile(relPath: string) {
+  const baseName = getBaseFileName(relPath);
+  renamingFile.value = relPath;
+  renameDraft.value = baseName;
+  renameError.value = '';
+  await nextTick();
+  const input = Array.isArray(renameInputRef.value)
+    ? renameInputRef.value[0]
+    : renameInputRef.value;
+  if (input) {
+    input.focus();
+    const dotIdx = baseName.toLowerCase().lastIndexOf('.java');
+    input.setSelectionRange(0, dotIdx > 0 ? dotIdx : baseName.length);
+  }
+}
+
+function cancelRenameFile() {
+  renamingFile.value = null;
+  renameDraft.value = '';
+  renameError.value = '';
+}
+
+async function confirmRenameFile() {
+  const student = currentStudent.value;
+  const oldFile = renamingFile.value;
+  if (!student || !oldFile || renamingInProgress.value) return;
+  const newName = renameDraft.value.trim();
+  if (!newName) {
+    renameError.value = 'New filename cannot be empty.';
+    return;
+  }
+
+  renamingInProgress.value = true;
+  renameError.value = '';
+  try {
+    const { student: updated, newFile } = await renameStudentFile(
+      props.assignment.id,
+      student.studentId,
+      oldFile,
+      newName
+    );
+    const nextCache = { ...sourceCache.value };
+    if (oldFile in nextCache && oldFile !== newFile) {
+      nextCache[newFile] = nextCache[oldFile];
+      delete nextCache[oldFile];
+      sourceCache.value = nextCache;
+    }
+    if (activeArtifactTab.value === `java:${oldFile}`) {
+      activeArtifactTab.value = `java:${newFile}`;
+    }
+    renamingFile.value = null;
+    renameDraft.value = '';
+    emit('student-updated', updated);
+    gradeFeedback.value = `Renamed to ${newFile} & re-evaluated (${updated.status}).`;
+  } catch (err) {
+    renameError.value = (err as Error).message;
+  } finally {
+    renamingInProgress.value = false;
+  }
+}
+
 function toggleEditMode() {
   if (!activeArtifactTab.value.startsWith('java:')) return;
   const relPath = activeArtifactTab.value.slice(5);
   draftSource.value = sourceCache.value[relPath] ?? '';
   editingSource.value = !editingSource.value;
+}
+
+async function handleCopyAllCode() {
+  const student = currentStudent.value;
+  if (!student || student.javaFiles.length === 0 || copyCodeState.value === 'loading') {
+    return;
+  }
+
+  resetCopyCodeState();
+  const token = copyCodeRunToken;
+  const studentId = student.studentId;
+  const files = [...student.javaFiles];
+  copyCodeState.value = 'loading';
+
+  try {
+    const entries = await Promise.all(
+      files.map(async (relPath) => {
+        const cached = sourceCache.value[relPath];
+        if (cached !== undefined) {
+          return { path: relPath, content: cached };
+        }
+        const res = await fetchStudentSource(props.assignment.id, studentId, relPath);
+        if (token === copyCodeRunToken && currentStudent.value?.studentId === studentId) {
+          sourceCache.value = { ...sourceCache.value, [relPath]: res.content };
+        }
+        return { path: relPath, content: res.content };
+      })
+    );
+
+    if (token !== copyCodeRunToken || currentStudent.value?.studentId !== studentId) {
+      return;
+    }
+
+    const assembled = assembleStudentJavaCode(entries);
+    await copyTextToClipboard(assembled.text);
+
+    if (token !== copyCodeRunToken || currentStudent.value?.studentId !== studentId) {
+      return;
+    }
+
+    const lineLabel = `${assembled.lineCount} ${assembled.lineCount === 1 ? 'line' : 'lines'}`;
+    copyCodeSummary.value =
+      assembled.fileCount > 1
+        ? `Copied! (${assembled.fileCount} files, ${lineLabel})`
+        : `Copied! (${lineLabel})`;
+    copyCodeState.value = 'success';
+    copyCodeResetTimer = setTimeout(() => {
+      if (token === copyCodeRunToken) {
+        copyCodeState.value = 'idle';
+        copyCodeSummary.value = '';
+        copyCodeResetTimer = null;
+      }
+    }, 2000);
+  } catch {
+    if (token !== copyCodeRunToken || currentStudent.value?.studentId !== studentId) {
+      return;
+    }
+    copyCodeState.value = 'error';
+    copyCodeSummary.value = 'Copy Failed';
+    copyCodeResetTimer = setTimeout(() => {
+      if (token === copyCodeRunToken) {
+        copyCodeState.value = 'idle';
+        copyCodeSummary.value = '';
+        copyCodeResetTimer = null;
+      }
+    }, 2500);
+  }
 }
 
 async function handleSaveEditedJava() {
@@ -589,7 +878,10 @@ function onKeyDown(e: KeyboardEvent) {
 }
 
 onMounted(() => window.addEventListener('keydown', onKeyDown));
-onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeyDown);
+  resetCopyCodeState();
+});
 </script>
 
 <template>
@@ -671,6 +963,23 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
                 {{ currentStudent.execution.durationMs }}ms · exit
                 {{ currentStudent.execution.exitCode ?? '—' }}
               </span>
+              <button
+                v-if="currentStudent.status === 'MISSING'"
+                type="button"
+                data-testid="fetch-student-submission-header-btn"
+                class="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-300 hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                :disabled="!isCanvasLinked || fetchingCanvasSub"
+                :title="
+                  isCanvasLinked
+                    ? 'Check Mango Canvas for a newly uploaded or late submission'
+                    : 'Available only for assignments pulled from Mango Canvas.'
+                "
+                @click="handleFetchStudentSubmission"
+              >
+                <Loader2 v-if="fetchingCanvasSub" class="h-3 w-3 animate-spin" />
+                <RefreshCw v-else class="h-3 w-3" />
+                {{ fetchingCanvasSub ? 'Fetching...' : 'Fetch Submission' }}
+              </button>
               <span
                 v-if="currentStudent.attempt && currentStudent.attempt > 1"
                 class="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300"
@@ -779,13 +1088,85 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
           </div>
         </div>
 
+        <!-- Persistent Fetch Status Banner (visible after transitioning from MISSING) -->
+        <div
+          v-if="fetchCanvasNotice && currentStudent.status !== 'MISSING'"
+          data-testid="fetch-canvas-notice"
+          class="flex items-center justify-between gap-2 border-b px-4 py-2 text-xs font-medium"
+          :class="{
+            'border-emerald-500/30 bg-emerald-950/30 text-emerald-300': fetchCanvasNotice.kind === 'found',
+            'border-amber-500/30 bg-amber-950/30 text-amber-300': fetchCanvasNotice.kind === 'not-found' || fetchCanvasNotice.kind === 'warning',
+            'border-rose-500/30 bg-rose-950/30 text-rose-300': fetchCanvasNotice.kind === 'error',
+          }"
+        >
+          <span>{{ fetchCanvasNotice.text }}</span>
+          <button
+            type="button"
+            class="rounded p-0.5 opacity-70 hover:opacity-100"
+            @click="fetchCanvasNotice = null"
+          >
+            <X class="h-3.5 w-3.5" />
+          </button>
+        </div>
+
         <!-- Written / Handwriting Viewer -->
         <WrittenViewer
           v-if="isWrittenAssignment"
           :assignment="assignment"
           :student="currentStudent"
+          :can-fetch-canvas="isCanvasLinked"
+          :fetching-canvas-submission="fetchingCanvasSub"
+          :fetch-canvas-notice="fetchCanvasNotice"
           @open-settings="emit('open-settings')"
+          @fetch-student-submission="handleFetchStudentSubmission"
         />
+
+        <!-- Coding Missing Submission State -->
+        <div
+          v-else-if="currentStudent.status === 'MISSING'"
+          data-testid="coding-missing-state"
+          class="flex flex-1 flex-col items-center justify-center gap-3 bg-slate-950 p-8 text-center"
+        >
+          <div class="flex h-14 w-14 items-center justify-center rounded-2xl border border-zinc-700 bg-zinc-900 text-zinc-400">
+            <UserX class="h-7 w-7" />
+          </div>
+          <div class="space-y-1">
+            <h3 class="text-sm font-semibold text-slate-200">No Submission on Mango Canvas</h3>
+            <p class="max-w-md text-xs text-slate-400">
+              This student has not submitted files yet. Fetch directly from Mango Canvas to pull a late submission without recreating this assignment.
+            </p>
+          </div>
+          <div class="flex flex-col items-center gap-2">
+            <button
+              type="button"
+              data-testid="fetch-student-submission-btn"
+              class="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3.5 py-2 text-xs font-semibold text-amber-300 transition-colors hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+              :disabled="!isCanvasLinked || fetchingCanvasSub"
+              :title="
+                isCanvasLinked
+                  ? 'Check Mango Canvas for a newly uploaded or late submission'
+                  : 'Available only for assignments pulled from Mango Canvas.'
+              "
+              @click="handleFetchStudentSubmission"
+            >
+              <Loader2 v-if="fetchingCanvasSub" class="h-3.5 w-3.5 animate-spin" />
+              <RefreshCw v-else class="h-3.5 w-3.5" />
+              {{ fetchingCanvasSub ? 'Fetching from Mango...' : 'Fetch Student Submission' }}
+            </button>
+            <p
+              v-if="fetchCanvasNotice"
+              data-testid="fetch-canvas-notice"
+              class="max-w-md rounded-md px-2.5 py-1 text-xs font-medium"
+              :class="{
+                'bg-emerald-500/15 text-emerald-300': fetchCanvasNotice.kind === 'found',
+                'bg-amber-500/15 text-amber-300': fetchCanvasNotice.kind === 'not-found' || fetchCanvasNotice.kind === 'warning',
+                'bg-rose-500/15 text-rose-300': fetchCanvasNotice.kind === 'error',
+              }"
+            >
+              {{ fetchCanvasNotice.text }}
+            </p>
+          </div>
+        </div>
 
         <!-- Coding Diff + Code Inspection -->
         <template v-else>
@@ -826,7 +1207,40 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
         <div class="flex min-h-0 flex-1 flex-col border-b border-slate-800">
           <div class="grid grid-cols-2 border-b border-slate-800 bg-slate-900/40 text-[11px] font-semibold tracking-wide text-slate-400 uppercase">
             <div class="border-r border-slate-800 px-3 py-1.5">Expected Outcome</div>
-            <div class="px-3 py-1.5">Student Actual stdout</div>
+            <div class="flex items-center justify-between gap-2 px-3 py-1">
+              <span>Student Actual stdout</span>
+              <div
+                v-if="showStdoutModeToggle"
+                class="inline-flex rounded border border-slate-700 bg-slate-950 p-0.5 text-[10px] font-medium normal-case"
+              >
+                <button
+                  type="button"
+                  data-testid="stdout-mode-clean"
+                  class="rounded px-2 py-0.5 transition-colors"
+                  :class="
+                    stdoutViewMode === 'clean'
+                      ? 'bg-amber-500 text-slate-950'
+                      : 'text-slate-400 hover:text-slate-200'
+                  "
+                  @click="stdoutViewMode = 'clean'"
+                >
+                  Clean Output
+                </button>
+                <button
+                  type="button"
+                  data-testid="stdout-mode-raw"
+                  class="rounded px-2 py-0.5 transition-colors"
+                  :class="
+                    stdoutViewMode === 'raw'
+                      ? 'bg-amber-500 text-slate-950'
+                      : 'text-slate-400 hover:text-slate-200'
+                  "
+                  @click="stdoutViewMode = 'raw'"
+                >
+                  Raw Stdout
+                </button>
+              </div>
+            </div>
           </div>
 
           <div class="grid min-h-0 flex-1 grid-cols-2 overflow-auto font-mono text-xs">
@@ -887,20 +1301,73 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
           <div class="flex items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/40 px-3 py-1.5">
             <div class="flex items-center gap-1 overflow-x-auto">
               <template v-for="tab in artifactTabs" :key="tab.kind === 'java' ? 'java:' + tab.path : tab.kind">
-                <button
-                  v-if="tab.kind === 'java'"
-                  type="button"
-                  class="inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1 font-mono text-xs transition-colors"
+                <div
+                  v-if="tab.kind === 'java' && renamingFile === tab.path"
+                  class="inline-flex shrink-0 items-center gap-1 rounded-md bg-slate-800 px-1.5 py-0.5 ring-1 ring-amber-500/60"
+                >
+                  <Code2 class="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                  <input
+                    ref="renameInputRef"
+                    v-model="renameDraft"
+                    data-testid="rename-file-input"
+                    type="text"
+                    class="w-40 bg-slate-950 px-1.5 py-0.5 font-mono text-xs text-slate-100 focus:outline-none"
+                    :disabled="renamingInProgress"
+                    @keydown.enter.prevent="confirmRenameFile"
+                    @keydown.esc.prevent="cancelRenameFile"
+                  />
+                  <button
+                    type="button"
+                    data-testid="rename-file-confirm"
+                    class="rounded p-0.5 text-emerald-400 hover:bg-emerald-500/20 disabled:opacity-50"
+                    title="Confirm rename"
+                    :disabled="renamingInProgress"
+                    @click="confirmRenameFile"
+                  >
+                    <Loader2 v-if="renamingInProgress" class="h-3.5 w-3.5 animate-spin" />
+                    <Check v-else class="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="rename-file-cancel"
+                    class="rounded p-0.5 text-slate-400 hover:bg-slate-700 hover:text-slate-100 disabled:opacity-50"
+                    title="Cancel rename"
+                    :disabled="renamingInProgress"
+                    @click="cancelRenameFile"
+                  >
+                    <X class="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <div
+                  v-else-if="tab.kind === 'java'"
+                  class="inline-flex shrink-0 items-center gap-0.5 rounded-md transition-colors"
                   :class="
                     activeArtifactTab === 'java:' + tab.path
                       ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/40'
                       : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
                   "
-                  @click="selectTab('java:' + tab.path)"
                 >
-                  <Code2 class="h-3.5 w-3.5" />
-                  {{ tab.path }}
-                </button>
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1.5 py-1 pl-2.5 pr-1 font-mono text-xs"
+                    title="Double-click to rename file"
+                    @click="selectTab('java:' + tab.path)"
+                    @dblclick.stop="startRenameFile(tab.path)"
+                  >
+                    <Code2 class="h-3.5 w-3.5" />
+                    {{ tab.path }}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="rename-file-btn"
+                    class="mr-1 rounded p-0.5 opacity-60 hover:bg-slate-700/60 hover:opacity-100"
+                    title="Rename file"
+                    @click.stop="startRenameFile(tab.path)"
+                  >
+                    <Pencil class="h-3 w-3" />
+                  </button>
+                </div>
 
                 <button
                   v-else-if="tab.kind === 'screenshots'"
@@ -931,33 +1398,93 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
                   <FileSpreadsheet class="h-3.5 w-3.5" />
                   CSVs ({{ currentStudent.csvFiles.length }})
                 </button>
+
+                <button
+                  v-else-if="tab.kind === 'transcript'"
+                  type="button"
+                  data-testid="tab-transcript"
+                  class="inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1 text-xs transition-colors"
+                  :class="
+                    activeArtifactTab === 'transcript'
+                      ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/40'
+                      : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                  "
+                  @click="selectTab('transcript')"
+                >
+                  <Terminal class="h-3.5 w-3.5" />
+                  Interactive Input / Terminal Transcript
+                </button>
               </template>
             </div>
 
-            <div
-              v-if="activeArtifactTab.startsWith('java:')"
-              class="flex shrink-0 items-center gap-1.5"
-            >
-              <button
-                v-if="editingSource"
-                type="button"
-                class="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
-                :disabled="savingSource"
-                @click="handleSaveEditedJava"
-              >
-                <Loader2 v-if="savingSource" class="h-3.5 w-3.5 animate-spin" />
-                <Save v-else class="h-3.5 w-3.5" />
-                Save &amp; Re-run
-              </button>
+            <div class="flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
-                class="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800"
-                @click="toggleEditMode"
+                data-testid="copy-all-code-btn"
+                class="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50"
+                :class="
+                  copyCodeState === 'success'
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                    : copyCodeState === 'error'
+                    ? 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                    : 'border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800 hover:text-slate-100'
+                "
+                :disabled="currentStudent.javaFiles.length === 0 || copyCodeState === 'loading'"
+                @click="handleCopyAllCode"
               >
-                <Pencil class="h-3.5 w-3.5" />
-                {{ editingSource ? 'Cancel Edit' : 'Edit & Re-run' }}
+                <Loader2 v-if="copyCodeState === 'loading'" class="h-3.5 w-3.5 animate-spin" />
+                <Check v-else-if="copyCodeState === 'success'" class="h-3.5 w-3.5 text-emerald-400" />
+                <AlertCircle v-else-if="copyCodeState === 'error'" class="h-3.5 w-3.5 text-rose-400" />
+                <Copy v-else class="h-3.5 w-3.5" />
+                <span v-if="copyCodeState === 'loading'">Copying...</span>
+                <span v-else-if="copyCodeState === 'success'">{{ copyCodeSummary }}</span>
+                <span v-else-if="copyCodeState === 'error'">Copy Failed</span>
+                <span v-else>
+                  {{
+                    currentStudent.javaFiles.length > 1
+                      ? `Copy All Code (${currentStudent.javaFiles.length})`
+                      : 'Copy All Code'
+                  }}
+                </span>
               </button>
+
+              <template v-if="activeArtifactTab.startsWith('java:')">
+                <button
+                  v-if="editingSource"
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+                  :disabled="savingSource"
+                  @click="handleSaveEditedJava"
+                >
+                  <Loader2 v-if="savingSource" class="h-3.5 w-3.5 animate-spin" />
+                  <Save v-else class="h-3.5 w-3.5" />
+                  Save &amp; Re-run
+                </button>
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800"
+                  @click="toggleEditMode"
+                >
+                  <Pencil class="h-3.5 w-3.5" />
+                  {{ editingSource ? 'Cancel Edit' : 'Edit & Re-run' }}
+                </button>
+              </template>
             </div>
+          </div>
+
+          <div
+            v-if="renameError"
+            data-testid="rename-error"
+            class="flex items-center justify-between gap-2 border-b border-rose-500/40 bg-rose-950/40 px-3 py-1.5 text-xs text-rose-300"
+          >
+            <span>{{ renameError }}</span>
+            <button
+              type="button"
+              class="rounded p-0.5 text-rose-300 hover:bg-rose-500/20"
+              @click="renameError = ''"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
           </div>
 
           <div class="min-h-0 flex-1 overflow-auto">
@@ -1035,6 +1562,50 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown));
                   <li v-for="csv in currentStudent.csvFiles" :key="csv">{{ csv }}</li>
                 </ul>
                 <p v-else class="text-slate-500">None submitted directly by student.</p>
+              </div>
+            </div>
+
+            <!-- Interactive Input / Terminal Transcript -->
+            <div
+              v-else-if="activeArtifactTab === 'transcript'"
+              data-testid="transcript-panel"
+              class="grid grid-cols-1 gap-4 p-4 text-xs lg:grid-cols-3"
+            >
+              <div class="rounded-lg border border-slate-800 bg-slate-900/60 p-3">
+                <h4 class="mb-2 text-[11px] font-semibold tracking-wide text-sky-300 uppercase">
+                  Fed stdin Input ({{ stdinLinesDisplay.length }} line{{ stdinLinesDisplay.length === 1 ? '' : 's' }})
+                </h4>
+                <div v-if="stdinLinesDisplay.length > 0" class="space-y-1 font-mono text-[11px]">
+                  <div
+                    v-for="(line, idx) in stdinLinesDisplay"
+                    :key="idx"
+                    class="flex items-center gap-2 rounded bg-slate-950/80 px-2 py-1"
+                  >
+                    <span class="w-5 shrink-0 text-right text-slate-600">{{ idx + 1 }}</span>
+                    <span
+                      v-if="line.trim() === ''"
+                      class="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-amber-300"
+                    >
+                      &lt;Enter&gt;
+                    </span>
+                    <span v-else class="break-all text-slate-200">{{ line }}</span>
+                  </div>
+                </div>
+                <p v-else class="text-slate-500 italic">No stdin lines configured.</p>
+              </div>
+
+              <div class="rounded-lg border border-slate-800 bg-slate-900/60 p-3 lg:col-span-2">
+                <h4 class="mb-2 text-[11px] font-semibold tracking-wide text-emerald-300 uppercase">
+                  Reconstructed Terminal Transcript
+                </h4>
+                <pre
+                  v-if="resolvedExecutionOutputs.interactiveTranscript"
+                  data-testid="transcript-output"
+                  class="max-h-72 overflow-auto rounded border border-slate-800 bg-slate-950 p-3 font-mono text-[12px] leading-relaxed whitespace-pre-wrap text-slate-200"
+                >{{ resolvedExecutionOutputs.interactiveTranscript }}</pre>
+                <p v-else class="text-slate-500 italic">
+                  No interactive transcript captured for this execution.
+                </p>
               </div>
             </div>
           </div>

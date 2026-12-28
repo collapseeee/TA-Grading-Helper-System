@@ -5,9 +5,22 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { parseCanvasAssignmentUrl, parseNextLinkHeader } from '../canvasSync.js';
+import {
+  assertReadOnlyGetRequest,
+  CANVAS_READ_ONLY_ERROR,
+  CanvasSyncError,
+  fetchSingleCanvasSubmission,
+  parseCanvasAssignmentUrl,
+  parseNextLinkHeader,
+} from '../canvasSync.js';
 import { app } from '../index.js';
-import type { AppStatePayload, CanvasSyncSummary, CanvasTokenStatus } from '../types.js';
+import { deleteCanvasCredentials, writeCanvasCredentials } from '../store.js';
+import type {
+  AppStatePayload,
+  CanvasSyncSummary,
+  CanvasTokenStatus,
+  StudentSubmission,
+} from '../types.js';
 
 let tmpWorkspaceDir = '';
 let appServer: Server;
@@ -390,5 +403,285 @@ describe('Mango Canvas API submission timestamp sync', () => {
       }
     );
     expect(afterDelRes.status).toBe(400);
+  }, 30_000);
+
+  it('enforces read-only GET-only guardrail on outbound Canvas requests', () => {
+    expect(() => assertReadOnlyGetRequest({ method: 'GET' })).not.toThrow();
+
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+      expect(() => assertReadOnlyGetRequest({ method })).toThrowError(CanvasSyncError);
+      expect(() => assertReadOnlyGetRequest({ method })).toThrow(CANVAS_READ_ONLY_ERROR);
+    }
+
+    expect(() =>
+      assertReadOnlyGetRequest({ method: 'GET', body: JSON.stringify({ score: 10 }) })
+    ).toThrowError(CanvasSyncError);
+    expect(() =>
+      assertReadOnlyGetRequest({ method: 'GET', body: JSON.stringify({ score: 10 }) })
+    ).toThrow('Canvas client is strictly read-only: only GET requests are allowed.');
+  });
+
+  it('fetches single student submission (read-only GET), handles NOT_FOUND/404, and ingests late coding submission cleanly', async () => {
+    const dueDate = '2026-12-01T16:59:59.000Z';
+    const lateSubIso = '2026-12-03T12:00:00.000Z'; // 2 days late -> WEEK_1 (-25%)
+    const singleToken = 'single-fetch-token-67890';
+    const observedMethods: string[] = [];
+    let bobSubmitted = false;
+
+    const singleMock = http.createServer((req, res) => {
+      observedMethods.push(req.method || '');
+      if (req.headers.authorization !== `Bearer ${singleToken}`) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ errors: [{ message: 'Unauthorized' }] }));
+        return;
+      }
+
+      const url = new URL(req.url || '/', singleOrigin);
+      if (url.pathname === '/api/v1/courses/321/assignments/654/submissions') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify([
+            {
+              user_id: 5001,
+              submission_type: 'online_upload',
+              workflow_state: 'submitted',
+              submitted_at: '2026-12-01T10:00:00.000Z',
+              late: false,
+              seconds_late: 0,
+              user: { id: 5001, name: 'Alice OnTime', sis_user_id: '692115801' },
+              attachments: [
+                {
+                  id: 1,
+                  filename: 'Main.java',
+                  display_name: 'Main.java',
+                  url: `${singleOrigin}/files/alice-main.java`,
+                },
+              ],
+            },
+            bobSubmitted
+              ? {
+                  user_id: 5002,
+                  submission_type: 'online_upload',
+                  workflow_state: 'submitted',
+                  submitted_at: lateSubIso,
+                  late: true,
+                  seconds_late: 2 * 24 * 60 * 60,
+                  score: 7.5,
+                  grade: '7.5',
+                  grade_matches_current_submission: true,
+                  submission_comments: [{ comment: 'Submitted late, sorry!' }],
+                  user: { id: 5002, name: 'Bob Late', sis_user_id: '692115802' },
+                  attachments: [
+                    {
+                      id: 2,
+                      filename: 'Main(1).java',
+                      display_name: 'Main(1).java',
+                      url: `${singleOrigin}/files/bob-main.java`,
+                    },
+                  ],
+                }
+              : {
+                  user_id: 5002,
+                  submission_type: null,
+                  workflow_state: 'unsubmitted',
+                  submitted_at: null,
+                  late: false,
+                  user: { id: 5002, name: 'Bob Late', sis_user_id: '692115802' },
+                  attachments: [],
+                },
+          ])
+        );
+        return;
+      }
+
+      if (url.pathname === '/api/v1/courses/321/assignments/654/submissions/5002') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (!bobSubmitted) {
+          res.end(
+            JSON.stringify({
+              user_id: 5002,
+              submission_type: null,
+              workflow_state: 'unsubmitted',
+              submitted_at: null,
+              late: false,
+              user: { id: 5002, name: 'Bob Late', sis_user_id: '692115802' },
+              attachments: [],
+            })
+          );
+        } else {
+          res.end(
+            JSON.stringify({
+              user_id: 5002,
+              submission_type: 'online_upload',
+              workflow_state: 'submitted',
+              submitted_at: lateSubIso,
+              late: true,
+              seconds_late: 2 * 24 * 60 * 60,
+              score: 7.5,
+              grade: '7.5',
+              grade_matches_current_submission: true,
+              submission_comments: [{ comment: 'Submitted late, sorry!' }],
+              user: { id: 5002, name: 'Bob Late', sis_user_id: '692115802' },
+              attachments: [
+                {
+                  id: 2,
+                  filename: 'Main(1).java',
+                  display_name: 'Main(1).java',
+                  url: `${singleOrigin}/files/bob-main.java`,
+                },
+              ],
+            })
+          );
+        }
+        return;
+      }
+
+      if (url.pathname === '/api/v1/courses/321/assignments/654/submissions/9999') {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ errors: [{ message: 'Not found' }] }));
+        return;
+      }
+
+      if (url.pathname === '/files/alice-main.java') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end(makeJava('HELLO'));
+        return;
+      }
+
+      if (url.pathname === '/files/bob-main.java') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end(makeJava('HELLO'));
+        return;
+      }
+
+      if (url.pathname === '/api/v1/courses/321') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 321, name: 'CS101', course_code: 'CS101' }));
+        return;
+      }
+
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ errors: [{ message: 'Not found' }] }));
+    });
+
+    await new Promise<void>((resolve) => singleMock.listen(0, '127.0.0.1', () => resolve()));
+    const singleOrigin = `http://127.0.0.1:${(singleMock.address() as AddressInfo).port}`;
+
+    try {
+      // 1) Direct unit tests on fetchSingleCanvasSubmission: 404 & unsubmitted & fallback
+      const notFound404 = await fetchSingleCanvasSubmission({
+        baseUrl: singleOrigin,
+        apiToken: singleToken,
+        courseId: '321',
+        assignmentId: '654',
+        canvasUserId: '9999',
+        studentId: '692115999',
+      });
+      expect(notFound404).toEqual({ found: false });
+
+      const unsubDirect = await fetchSingleCanvasSubmission({
+        baseUrl: singleOrigin,
+        apiToken: singleToken,
+        courseId: '321',
+        assignmentId: '654',
+        canvasUserId: '5002',
+        studentId: '692115802',
+      });
+      expect(unsubDirect).toEqual({ found: false });
+
+      const fallbackFound = await fetchSingleCanvasSubmission({
+        baseUrl: singleOrigin,
+        apiToken: singleToken,
+        courseId: '321',
+        assignmentId: '654',
+        canvasUserId: null,
+        studentId: '692115801',
+      });
+      expect(fallbackFound.found).toBe(true);
+
+      // 2) Create a non-Canvas local assignment -> endpoint returns 400
+      const zipLocal = new AdmZip();
+      zipLocal.addFile('692115801Alice_1_1_Main.java', Buffer.from(makeJava('HELLO'), 'utf-8'));
+      const localForm = new FormData();
+      localForm.append('name', 'Local Non-Canvas Lab');
+      localForm.append('dueDate', dueDate);
+      localForm.append('maxScore', '10');
+      localForm.append('expectedOutput', 'HELLO');
+      localForm.append('submissionZip', new Blob([zipLocal.toBuffer()]), 'subs.zip');
+      const localRes = await fetch(`${appBaseUrl}/api/setup`, { method: 'POST', body: localForm });
+      const localState = (await localRes.json()) as AppStatePayload;
+
+      const nonCanvasFetch = await fetch(
+        `${appBaseUrl}/api/assignments/${localState.assignment!.id}/students/692115801/fetch-canvas-submission`,
+        { method: 'POST' }
+      );
+      expect(nonCanvasFetch.status).toBe(400);
+
+      // 3) Pull Canvas coding assignment where Alice submitted and Bob is MISSING
+      await writeCanvasCredentials(singleToken, singleOrigin);
+      const canvasForm = new FormData();
+      canvasForm.append('name', 'Canvas Single Fetch Lab');
+      canvasForm.append('assignmentType', 'coding');
+      canvasForm.append('dueDate', dueDate);
+      canvasForm.append('maxScore', '10');
+      canvasForm.append('expectedOutput', 'HELLO');
+      canvasForm.append('canvasAssignmentUrl', `${singleOrigin}/courses/321/assignments/654`);
+
+      const canvasSetupRes = await fetch(`${appBaseUrl}/api/setup/canvas`, {
+        method: 'POST',
+        body: canvasForm,
+      });
+      expect(canvasSetupRes.status).toBe(200);
+      const canvasState = (await canvasSetupRes.json()) as AppStatePayload;
+      const asgId = canvasState.assignment!.id;
+
+      const aliceBefore = canvasState.students.find((s) => s.studentId === '692115801')!;
+      const bobBefore = canvasState.students.find((s) => s.studentId === '692115802')!;
+      expect(aliceBefore.status).toBe('CORRECT');
+      expect(aliceBefore.score).toBe(10);
+      expect(bobBefore.status).toBe('MISSING');
+
+      // 4) Fetch Bob while still unsubmitted -> NOT_FOUND, Bob remains MISSING
+      const notYetRes = await fetch(
+        `${appBaseUrl}/api/assignments/${asgId}/students/692115802/fetch-canvas-submission`,
+        { method: 'POST' }
+      );
+      expect(notYetRes.status).toBe(200);
+      const notYetBody = (await notYetRes.json()) as { found: boolean; status?: string };
+      expect(notYetBody.found).toBe(false);
+      expect(notYetBody.status).toBe('NOT_FOUND');
+
+      // 5) Bob submits late -> Fetch Bob -> compiles Main(1).java -> Main.java, CORRECT with -25% (7.5), Alice untouched
+      bobSubmitted = true;
+      const foundRes = await fetch(
+        `${appBaseUrl}/api/assignments/${asgId}/students/692115802/fetch-canvas-submission`,
+        { method: 'POST' }
+      );
+      expect(foundRes.status).toBe(200);
+      const foundBody = (await foundRes.json()) as { found: boolean; student: StudentSubmission };
+      expect(foundBody.found).toBe(true);
+      expect(foundBody.student.status).toBe('CORRECT');
+      expect(foundBody.student.isCanvasLate).toBe(true);
+      expect(foundBody.student.latePenaltyTier).toBe('WEEK_1');
+      expect(foundBody.student.score).toBe(7.5);
+      expect(foundBody.student.javaFiles).toEqual(['Main.java']);
+      expect(foundBody.student.canvasGrade?.score).toBe(7.5);
+      expect(foundBody.student.canvasGrade?.gradeMatchesCurrentSubmission).toBe(true);
+      expect(foundBody.student.canvasGrade?.comments).toContain('Submitted late, sorry!');
+
+      // Verify Alice was completely untouched
+      const afterStateRes = await fetch(`${appBaseUrl}/api/state?assignmentId=${asgId}`);
+      const afterState = (await afterStateRes.json()) as AppStatePayload;
+      const aliceAfter = afterState.students.find((s) => s.studentId === '692115801')!;
+      expect(aliceAfter.status).toBe('CORRECT');
+      expect(aliceAfter.score).toBe(10);
+
+      // Verify 100% of outbound calls to Mango Canvas were GET
+      expect(observedMethods.length).toBeGreaterThan(0);
+      expect(observedMethods.every((m) => m === 'GET')).toBe(true);
+    } finally {
+      await deleteCanvasCredentials();
+      await new Promise<void>((resolve) => singleMock.close(() => resolve()));
+    }
   }, 30_000);
 });

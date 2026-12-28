@@ -5,6 +5,8 @@ import type {
   AssignmentConfig,
   AssignmentSummary,
   CanvasTokenStatus,
+  CourseRosterSummary,
+  CourseStudentRepo,
   GradesDatabase,
   StudentSubmission,
   WorkspaceIndex,
@@ -192,6 +194,82 @@ export async function ensureWorkspaceRoot(): Promise<void> {
 
 export function getAssignmentDir(assignmentId: string): string {
   return path.join(getAssignmentsRoot(), assignmentId);
+}
+
+export function sanitizeCourseId(courseId: string): string {
+  const cleaned = courseId
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return cleaned || 'default-course';
+}
+
+export function getCoursesRoot(): string {
+  return path.join(getWorkspaceRoot(), 'courses');
+}
+
+export function getCourseDir(courseId: string): string {
+  return path.join(getCoursesRoot(), sanitizeCourseId(courseId));
+}
+
+export function getCourseReposJsonPath(courseId: string): string {
+  return path.join(getCourseDir(courseId), 'repos.json');
+}
+
+export function getCourseReposRoot(courseId: string): string {
+  return path.join(getCourseDir(courseId), 'repos');
+}
+
+export function getCourseStudentRepoDir(courseId: string, studentId: string): string {
+  const safeStudentId = studentId.replace(/[^a-zA-Z0-9._-]/g, '_');
+  return path.join(getCourseReposRoot(courseId), safeStudentId);
+}
+
+export async function readCourseRepos(
+  courseId: string
+): Promise<Record<string, CourseStudentRepo>> {
+  const data = await readJsonFile<Record<string, CourseStudentRepo>>(
+    getCourseReposJsonPath(courseId)
+  );
+  return data ?? {};
+}
+
+export async function writeCourseRepos(
+  courseId: string,
+  repos: Record<string, CourseStudentRepo>
+): Promise<void> {
+  const filePath = getCourseReposJsonPath(courseId);
+  await withFileLock(filePath, () => writeJsonAtomic(filePath, repos));
+}
+
+export async function listCourseRosters(): Promise<CourseRosterSummary[]> {
+  const coursesRoot = getCoursesRoot();
+  let entries: Array<{ name: string; isDirectory(): boolean }> = [];
+  try {
+    entries = await fs.readdir(coursesRoot, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const summaries: CourseRosterSummary[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const repos = await readCourseRepos(entry.name);
+    const list = Object.values(repos);
+    let latestMs = 0;
+    for (const r of list) {
+      const ts = r.lastPulledAt ? Date.parse(r.lastPulledAt) : 0;
+      if (Number.isFinite(ts) && ts > latestMs) latestMs = ts;
+    }
+    summaries.push({
+      courseId: entry.name,
+      repoCount: list.length,
+      updatedAt: latestMs > 0 ? new Date(latestMs).toISOString() : null,
+    });
+  }
+  summaries.sort((a, b) => a.courseId.localeCompare(b.courseId));
+  return summaries;
 }
 
 export function getAnswerKeyDir(assignmentId: string): string {
@@ -384,6 +462,8 @@ export async function listAssignmentSummaries(): Promise<AssignmentSummary[]> {
       id: config.id,
       name: config.name,
       ...(config.courseName ? { courseName: config.courseName } : {}),
+      ...(config.note ? { note: config.note } : {}),
+      ...(config.runnerType ? { runnerType: config.runnerType } : {}),
       dueDate: config.dueDate,
       maxScore: config.maxScore,
       createdAt: config.createdAt,

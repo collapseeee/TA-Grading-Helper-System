@@ -1,23 +1,30 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import {
+  AlertCircle,
   AlertTriangle,
   ArrowRight,
   Calendar,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   FileCode2,
   Loader2,
+  Pencil,
   Play,
   Upload,
+  X,
 } from 'lucide-vue-next';
 import {
   fetchStudentSource,
   markStudentFixing,
+  renameStudentFile,
   resubmitStudent,
   saveStudentSource,
 } from '../api/client';
 import type { StudentSubmission } from '../types';
+import { assembleStudentJavaCode, copyTextToClipboard } from '../utils/copyCode';
 import { formatDateTime24, getTodayBeforeMidnightIso } from '../utils/deadline';
 import { getStatusMeta, isTriageStatus } from '../utils/status';
 import DeadlinePicker from './DeadlinePicker.vue';
@@ -46,7 +53,30 @@ const markingFixing = ref(false);
 const uploadingResubmit = ref(false);
 const actionError = ref('');
 const actionMessage = ref('');
+const renamingFile = ref<string | null>(null);
+const renameDraft = ref('');
+const renamingInProgress = ref(false);
+const renameInputRef = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
+const sourceCache = ref<Record<string, string>>({});
+const copyCodeState = ref<'idle' | 'loading' | 'success' | 'error'>('idle');
+const copyCodeSummary = ref('');
+let copyCodeResetTimer: ReturnType<typeof setTimeout> | null = null;
+let copyCodeRunToken = 0;
 let sourceLoadToken = 0;
+
+function resetCopyCodeState() {
+  copyCodeRunToken++;
+  if (copyCodeResetTimer !== null) {
+    clearTimeout(copyCodeResetTimer);
+    copyCodeResetTimer = null;
+  }
+  copyCodeState.value = 'idle';
+  copyCodeSummary.value = '';
+}
+
+onBeforeUnmount(() => {
+  resetCopyCodeState();
+});
 
 const showFixingForm = ref(false);
 const fixingDeadline = ref(getTodayBeforeMidnightIso());
@@ -76,6 +106,9 @@ watch(
     actionError.value = '';
     actionMessage.value = '';
     showFixingForm.value = false;
+    renamingFile.value = null;
+    resetCopyCodeState();
+    sourceCache.value = {};
     fixingDeadline.value =
       student?.resubmissionDeadline ?? getTodayBeforeMidnightIso();
     if (!student) {
@@ -108,6 +141,7 @@ async function loadSource(studentId: string, file: string) {
       return;
     }
     editorContent.value = res.content;
+    sourceCache.value = { ...sourceCache.value, [file]: res.content };
   } catch (err) {
     if (
       token !== sourceLoadToken ||
@@ -132,6 +166,139 @@ async function onSelectFile(file: string) {
   }
 }
 
+function getBaseFileName(relPath: string): string {
+  const parts = relPath.replace(/\\/g, '/').split('/');
+  return parts[parts.length - 1] || relPath;
+}
+
+async function startRenameFile(file: string) {
+  const baseName = getBaseFileName(file);
+  renamingFile.value = file;
+  renameDraft.value = baseName;
+  actionError.value = '';
+  await nextTick();
+  const input = Array.isArray(renameInputRef.value)
+    ? renameInputRef.value[0]
+    : renameInputRef.value;
+  if (input) {
+    input.focus();
+    const dotIdx = baseName.toLowerCase().lastIndexOf('.java');
+    input.setSelectionRange(0, dotIdx > 0 ? dotIdx : baseName.length);
+  }
+}
+
+function cancelRenameFile() {
+  renamingFile.value = null;
+  renameDraft.value = '';
+}
+
+async function confirmRenameFile() {
+  const student = currentStudent.value;
+  const oldFile = renamingFile.value;
+  if (!student || !oldFile || renamingInProgress.value) return;
+  const newName = renameDraft.value.trim();
+  if (!newName) {
+    actionError.value = 'New filename cannot be empty.';
+    return;
+  }
+
+  renamingInProgress.value = true;
+  actionError.value = '';
+  actionMessage.value = '';
+  try {
+    const { student: updated, newFile } = await renameStudentFile(
+      props.assignmentId,
+      student.studentId,
+      oldFile,
+      newName
+    );
+    const nextCache = { ...sourceCache.value };
+    if (oldFile in nextCache && oldFile !== newFile) {
+      nextCache[newFile] = nextCache[oldFile];
+      delete nextCache[oldFile];
+      sourceCache.value = nextCache;
+    }
+    if (selectedFile.value === oldFile) {
+      selectedFile.value = newFile;
+    }
+    renamingFile.value = null;
+    renameDraft.value = '';
+    emit('student-updated', updated);
+    actionMessage.value = `Renamed to ${newFile} & re-evaluated: status is now ${updated.status}.`;
+  } catch (err) {
+    actionError.value = (err as Error).message;
+  } finally {
+    renamingInProgress.value = false;
+  }
+}
+
+async function handleCopyAllCode() {
+  const student = currentStudent.value;
+  if (!student || student.javaFiles.length === 0 || copyCodeState.value === 'loading') {
+    return;
+  }
+
+  resetCopyCodeState();
+  const token = copyCodeRunToken;
+  const studentId = student.studentId;
+  const files = [...student.javaFiles];
+  copyCodeState.value = 'loading';
+
+  try {
+    const entries = await Promise.all(
+      files.map(async (relPath) => {
+        const cached = sourceCache.value[relPath];
+        if (cached !== undefined) {
+          return { path: relPath, content: cached };
+        }
+        const res = await fetchStudentSource(props.assignmentId, studentId, relPath);
+        if (token === copyCodeRunToken && currentStudent.value?.studentId === studentId) {
+          sourceCache.value = { ...sourceCache.value, [relPath]: res.content };
+        }
+        return { path: relPath, content: res.content };
+      })
+    );
+
+    if (token !== copyCodeRunToken || currentStudent.value?.studentId !== studentId) {
+      return;
+    }
+
+    const assembled = assembleStudentJavaCode(entries);
+    await copyTextToClipboard(assembled.text);
+
+    if (token !== copyCodeRunToken || currentStudent.value?.studentId !== studentId) {
+      return;
+    }
+
+    const lineLabel = `${assembled.lineCount} ${assembled.lineCount === 1 ? 'line' : 'lines'}`;
+    copyCodeSummary.value =
+      assembled.fileCount > 1
+        ? `Copied! (${assembled.fileCount} files, ${lineLabel})`
+        : `Copied! (${lineLabel})`;
+    copyCodeState.value = 'success';
+    copyCodeResetTimer = setTimeout(() => {
+      if (token === copyCodeRunToken) {
+        copyCodeState.value = 'idle';
+        copyCodeSummary.value = '';
+        copyCodeResetTimer = null;
+      }
+    }, 2000);
+  } catch {
+    if (token !== copyCodeRunToken || currentStudent.value?.studentId !== studentId) {
+      return;
+    }
+    copyCodeState.value = 'error';
+    copyCodeSummary.value = 'Copy Failed';
+    copyCodeResetTimer = setTimeout(() => {
+      if (token === copyCodeRunToken) {
+        copyCodeState.value = 'idle';
+        copyCodeSummary.value = '';
+        copyCodeResetTimer = null;
+      }
+    }, 2500);
+  }
+}
+
 async function handleSaveAndReeval() {
   if (!currentStudent.value || !selectedFile.value) return;
   savingCode.value = true;
@@ -145,6 +312,7 @@ async function handleSaveAndReeval() {
       editorContent.value
     );
     emit('student-updated', student);
+    sourceCache.value = { ...sourceCache.value, [selectedFile.value]: editorContent.value };
     actionMessage.value = `Saved & re-evaluated: status is now ${student.status}.`;
   } catch (err) {
     actionError.value = (err as Error).message;
@@ -456,21 +624,106 @@ async function handleResubmitFiles(event: Event) {
         </section>
 
         <section class="flex min-h-0 flex-col">
-          <div class="flex items-center gap-1.5 overflow-x-auto border-b border-slate-800 bg-slate-900/40 px-3 py-2">
+          <div class="flex items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/40 px-3 py-2">
+            <div class="flex min-w-0 items-center gap-1.5 overflow-x-auto">
             <FileCode2 class="mr-1 h-4 w-4 shrink-0 text-amber-400" />
+            <template v-for="file in currentStudent.javaFiles" :key="file">
+              <div
+                v-if="renamingFile === file"
+                class="inline-flex shrink-0 items-center gap-1 rounded-md bg-slate-800 px-1.5 py-0.5 ring-1 ring-amber-500/60"
+              >
+                <input
+                  ref="renameInputRef"
+                  v-model="renameDraft"
+                  data-testid="triage-rename-input"
+                  type="text"
+                  class="w-40 bg-slate-950 px-1.5 py-0.5 font-mono text-xs text-slate-100 focus:outline-none"
+                  :disabled="renamingInProgress"
+                  @keydown.enter.prevent="confirmRenameFile"
+                  @keydown.esc.prevent="cancelRenameFile"
+                />
+                <button
+                  type="button"
+                  data-testid="triage-rename-confirm"
+                  class="rounded p-0.5 text-emerald-400 hover:bg-emerald-500/20 disabled:opacity-50"
+                  title="Confirm rename"
+                  :disabled="renamingInProgress"
+                  @click="confirmRenameFile"
+                >
+                  <Loader2 v-if="renamingInProgress" class="h-3.5 w-3.5 animate-spin" />
+                  <Check v-else class="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  data-testid="triage-rename-cancel"
+                  class="rounded p-0.5 text-slate-400 hover:bg-slate-700 hover:text-slate-100 disabled:opacity-50"
+                  title="Cancel rename"
+                  :disabled="renamingInProgress"
+                  @click="cancelRenameFile"
+                >
+                  <X class="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              <div
+                v-else
+                class="inline-flex shrink-0 items-center gap-0.5 rounded-md transition-colors"
+                :class="
+                  selectedFile === file
+                    ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/40'
+                    : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                "
+              >
+                <button
+                  type="button"
+                  class="py-1 pl-2.5 pr-1 font-mono text-xs"
+                  title="Double-click to rename file"
+                  @click="onSelectFile(file)"
+                  @dblclick.stop="startRenameFile(file)"
+                >
+                  {{ file }}
+                </button>
+                <button
+                  type="button"
+                  data-testid="triage-rename-btn"
+                  class="mr-1 rounded p-0.5 opacity-60 hover:bg-slate-700/60 hover:opacity-100"
+                  title="Rename file"
+                  @click.stop="startRenameFile(file)"
+                >
+                  <Pencil class="h-3 w-3" />
+                </button>
+              </div>
+            </template>
+            </div>
+
             <button
-              v-for="file in currentStudent.javaFiles"
-              :key="file"
               type="button"
-              class="shrink-0 rounded-md px-2.5 py-1 font-mono text-xs transition-colors"
+              data-testid="triage-copy-all-code-btn"
+              class="inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50"
               :class="
-                selectedFile === file
-                  ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/40'
-                  : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                copyCodeState === 'success'
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                  : copyCodeState === 'error'
+                  ? 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                  : 'border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800 hover:text-slate-100'
               "
-              @click="onSelectFile(file)"
+              :disabled="currentStudent.javaFiles.length === 0 || copyCodeState === 'loading'"
+              @click="handleCopyAllCode"
             >
-              {{ file }}
+              <Loader2 v-if="copyCodeState === 'loading'" class="h-3.5 w-3.5 animate-spin" />
+              <Check v-else-if="copyCodeState === 'success'" class="h-3.5 w-3.5 text-emerald-400" />
+              <AlertCircle v-else-if="copyCodeState === 'error'" class="h-3.5 w-3.5 text-rose-400" />
+              <Copy v-else class="h-3.5 w-3.5" />
+              <span v-if="copyCodeState === 'loading'">Copying...</span>
+              <span v-else-if="copyCodeState === 'success'">{{ copyCodeSummary }}</span>
+              <span v-else-if="copyCodeState === 'error'">Copy Failed</span>
+              <span v-else>
+                {{
+                  currentStudent.javaFiles.length > 1
+                    ? `Copy All Code (${currentStudent.javaFiles.length})`
+                    : 'Copy All Code'
+                }}
+              </span>
             </button>
           </div>
 

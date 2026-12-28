@@ -9,6 +9,7 @@ import type {
   AssignmentConfig,
   CanvasAssignmentSummary,
   CanvasCourseSummary,
+  CanvasGradeSnapshot,
   CanvasSyncSummary,
   GradesDatabase,
   StudentSubmission,
@@ -46,6 +47,13 @@ export interface CanvasRemoteGroup {
   name?: string | null;
 }
 
+export interface CanvasRemoteSubmissionComment {
+  id?: number | string;
+  comment?: string | null;
+  author_name?: string | null;
+  created_at?: string | null;
+}
+
 export interface CanvasRemoteSubmission {
   id?: number | string;
   user_id: number | string;
@@ -58,9 +66,14 @@ export interface CanvasRemoteSubmission {
   late?: boolean;
   seconds_late?: number | null;
   workflow_state?: string;
+  score?: number | null;
+  grade?: string | null;
+  grade_matches_current_submission?: boolean | null;
+  graded_at?: string | null;
   user?: CanvasRemoteUser | null;
   group?: CanvasRemoteGroup | null;
   attachments?: CanvasRemoteAttachment[];
+  submission_comments?: CanvasRemoteSubmissionComment[];
 }
 
 export class CanvasSyncError extends Error {
@@ -237,6 +250,33 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export const CANVAS_READ_ONLY_ERROR =
+  'Canvas client is strictly read-only: only GET requests are allowed.';
+
+export function assertReadOnlyGetRequest(init: RequestInit): void {
+  if (init.method !== 'GET' || ('body' in init && init.body !== undefined && init.body !== null)) {
+    throw new CanvasSyncError(CANVAS_READ_ONLY_ERROR, 403);
+  }
+}
+
+async function canvasGet(
+  url: string,
+  options: {
+    headers: Record<string, string>;
+    timeoutMs: number;
+    fetchImpl: typeof fetch;
+  }
+): Promise<globalThis.Response> {
+  const requestInit: RequestInit = {
+    method: 'GET',
+    redirect: 'manual',
+    headers: options.headers,
+    signal: AbortSignal.timeout(options.timeoutMs),
+  };
+  assertReadOnlyGetRequest(requestInit);
+  return options.fetchImpl(url, requestInit);
+}
+
 async function fetchSameOriginJson(
   url: string,
   expectedOrigin: string,
@@ -254,14 +294,13 @@ async function fetchSameOriginJson(
 
     let res: globalThis.Response;
     try {
-      res = await fetchImpl(currentUrl, {
-        method: 'GET',
-        redirect: 'manual',
+      res = await canvasGet(currentUrl, {
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: 'application/json',
         },
-        signal: AbortSignal.timeout(15_000),
+        timeoutMs: 15_000,
+        fetchImpl,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Network error';
@@ -367,7 +406,7 @@ export async function fetchCanvasSubmissions(params: {
   let nextUrl: string | null =
     `${expectedOrigin}/api/v1/courses/${encodeURIComponent(params.courseId)}` +
     `/assignments/${encodeURIComponent(params.canvasAssignmentId)}` +
-    `/submissions?include[]=user&include[]=group&per_page=100`;
+    `/submissions?include[]=user&include[]=group&include[]=submission_comments&per_page=100`;
 
   const maxPages = 20;
   for (let page = 0; page < maxPages && nextUrl; page++) {
@@ -392,6 +431,125 @@ export async function fetchCanvasSubmissions(params: {
   }
 
   return results;
+}
+
+export function extractCanvasGradeSnapshot(
+  remote: CanvasRemoteSubmission,
+  syncedAt = new Date().toISOString()
+): CanvasGradeSnapshot {
+  const score =
+    typeof remote.score === 'number' && Number.isFinite(remote.score)
+      ? remote.score
+      : null;
+  const grade =
+    typeof remote.grade === 'string' && remote.grade.trim()
+      ? remote.grade.trim()
+      : null;
+  const comments = Array.isArray(remote.submission_comments)
+    ? remote.submission_comments
+        .map((c) => (typeof c?.comment === 'string' ? c.comment.trim() : ''))
+        .filter(Boolean)
+    : [];
+  return {
+    score,
+    grade,
+    gradeMatchesCurrentSubmission: Boolean(remote.grade_matches_current_submission),
+    comments,
+    syncedAt,
+  };
+}
+
+export function isCanvasSubmissionEmpty(remote: CanvasRemoteSubmission): boolean {
+  const hasAttachments = Array.isArray(remote.attachments) && remote.attachments.length > 0;
+  const hasUrl = typeof remote.url === 'string' && remote.url.trim().length > 0;
+  const hasBody = typeof remote.body === 'string' && remote.body.trim().length > 0;
+  const hasSubmittedAt =
+    typeof remote.submitted_at === 'string' && remote.submitted_at.trim().length > 0;
+
+  if (hasAttachments || hasUrl || hasBody) {
+    return false;
+  }
+  if (remote.workflow_state === 'unsubmitted' && !hasSubmittedAt) {
+    return true;
+  }
+  return !hasSubmittedAt;
+}
+
+export async function fetchSingleCanvasSubmission(params: {
+  baseUrl: string;
+  apiToken: string;
+  courseId: string;
+  assignmentId: string;
+  canvasUserId?: string | null;
+  studentId: string;
+  fetchImpl?: typeof fetch;
+}): Promise<{ found: true; submission: CanvasRemoteSubmission } | { found: false }> {
+  const token = params.apiToken.trim();
+  if (!token) {
+    throw new CanvasSyncError('Canvas personal access token is required.', 400);
+  }
+
+  const fetchFn = params.fetchImpl ?? fetch;
+  const expectedOrigin = parseCanvasBaseUrl(params.baseUrl);
+  const directUserId = (params.canvasUserId ?? '').trim();
+
+  if (directUserId) {
+    const url =
+      `${expectedOrigin}/api/v1/courses/${encodeURIComponent(params.courseId)}` +
+      `/assignments/${encodeURIComponent(params.assignmentId)}` +
+      `/submissions/${encodeURIComponent(directUserId)}` +
+      `?include[]=user&include[]=group&include[]=submission_comments`;
+
+    try {
+      const { data } = await fetchSameOriginJson(url, expectedOrigin, token, fetchFn);
+      if (!data || typeof data !== 'object' || Array.isArray(data) || !('user_id' in data)) {
+        return { found: false };
+      }
+      const sub = data as CanvasRemoteSubmission;
+      if (isCanvasSubmissionEmpty(sub)) {
+        return { found: false };
+      }
+      return { found: true, submission: sub };
+    } catch (err) {
+      if (err instanceof CanvasSyncError && err.statusCode === 404) {
+        return { found: false };
+      }
+      throw err;
+    }
+  }
+
+  // Fallback when canvasUserId is absent locally: fetch paginated list via canvasGet and match by SIS / 9-digit prefix / user id
+  let submissions: CanvasRemoteSubmission[];
+  try {
+    submissions = await fetchCanvasSubmissions({
+      baseUrl: expectedOrigin,
+      courseId: params.courseId,
+      canvasAssignmentId: params.assignmentId,
+      apiToken: token,
+      fetchImpl: fetchFn,
+    });
+  } catch (err) {
+    if (err instanceof CanvasSyncError && err.statusCode === 404) {
+      return { found: false };
+    }
+    throw err;
+  }
+
+  const targetId = params.studentId.trim();
+  const matched = submissions.find((sub) => {
+    const sisId = (sub.user?.sis_user_id ?? '').trim();
+    if (sisId && sisId === targetId) return true;
+    const rawName = (sub.user?.name ?? '').trim();
+    const prefix = rawName.match(/^(\d{9})\b/)?.[1];
+    if (prefix && prefix === targetId) return true;
+    if (String(sub.user?.id ?? sub.user_id) === targetId) return true;
+    return false;
+  });
+
+  if (!matched || isCanvasSubmissionEmpty(matched)) {
+    return { found: false };
+  }
+  return { found: true, submission: matched };
 }
 
 const TEACHING_ROLES = new Set([
@@ -662,11 +820,10 @@ export async function downloadCanvasAttachmentSafe(params: {
 
     let res: globalThis.Response;
     try {
-      res = await fetchFn(currentUrl.toString(), {
-        method: 'GET',
-        redirect: 'manual',
+      res = await canvasGet(currentUrl.toString(), {
         headers,
-        signal: AbortSignal.timeout(30_000),
+        timeoutMs: 30_000,
+        fetchImpl: fetchFn,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Network error';

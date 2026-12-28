@@ -1,5 +1,116 @@
 export type AssignmentType = 'coding' | 'written';
 
+export type RunnerType = 'java-cli' | 'web-repo';
+
+export type ExplanationStatus = 'PENDING' | 'EXPLAINED' | 'ABSENT_GRACE' | 'MISSED_ZERO';
+
+export interface CourseStudentRepo {
+  studentId: string;
+  studentName: string;
+  repoUrl: string;
+  defaultBranch?: string;
+  localRepoPath: string;
+  lastPulledAt: string | null;
+}
+
+export interface CourseRosterSummary {
+  courseId: string;
+  repoCount: number;
+  updatedAt: string | null;
+}
+
+export interface NpmScriptStep {
+  id: string;
+  label: string;
+  command: string;
+  timeoutMs: number;
+  required: boolean;
+}
+
+export interface RubricCriterion {
+  id: string;
+  label: string;
+  maxScore: number;
+  description?: string;
+}
+
+export interface WebAssignmentConfig {
+  runnerType: 'web-repo';
+  courseId: string;
+  labKeyword: string;
+  labStartDate: string;
+  dueDate: string;
+  lateDeadline: string;
+  minCommits: number;
+  pipelineCommands: NpmScriptStep[];
+  previewCommand: string;
+  autoCleanupNodeModules: boolean;
+  rubric: RubricCriterion[];
+}
+
+export interface WebScriptResult {
+  stepId: string;
+  label: string;
+  command: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  durationMs: number;
+  stdout: string;
+  stderr: string;
+}
+
+export interface WebGitCommit {
+  hash: string;
+  date: string;
+  author: string;
+  message: string;
+  isLate: boolean;
+  touchesSelectedFolder: boolean;
+}
+
+export interface WebGitMetrics {
+  commitCountOnTime: number;
+  commitCountLate: number;
+  commitsInWindow: WebGitCommit[];
+  allCommits?: WebGitCommit[];
+  meetsMinCommits: boolean;
+}
+
+export interface WebStudentEvaluation {
+  repoUrl: string;
+  canvasSubmittedAt?: string;
+  selectedSubfolder: string | null;
+  candidateSubfolders: string[];
+  nodeModulesInstalled: boolean;
+  scriptResults: WebScriptResult[];
+  gitMetrics: WebGitMetrics | null;
+  readmePath: string | null;
+  readmeHasImages: boolean;
+  rubricScores: Record<string, number | null>;
+  explanationStatus: ExplanationStatus;
+  excelChecked: boolean;
+  canvasSubmitted: boolean;
+  cloneError?: string | null;
+  urlSubfolderHint?: string | null;
+}
+
+export interface StorageUsageStats {
+  totalBytes: number;
+  reposSourceBytes: number;
+  nodeModulesBytes: number;
+  otherWorkspaceBytes: number;
+}
+
+export interface ActivePreviewInfo {
+  assignmentId: string;
+  studentId: string;
+  port: number;
+  pid: number | null;
+  url: string;
+  startedAt: string;
+  mode: 'process' | 'static';
+}
+
 export type LatePenaltyTier = 'NONE' | 'WEEK_1' | 'OVER_WEEK_1';
 
 export type SubmittedAtSource = 'canvas_api' | 'file_mtime' | 'resubmit';
@@ -20,7 +131,10 @@ export interface AssignmentConfig {
   id: string;
   name: string;
   courseName?: string;
+  note?: string;
   assignmentType?: AssignmentType;
+  runnerType?: RunnerType;
+  webConfig?: WebAssignmentConfig;
   dueDate: string;
   maxScore: number;
   expectedOutput: string;
@@ -30,6 +144,7 @@ export interface AssignmentConfig {
   stdinInput: string;
   timeoutMs: number;
   normalizeWhitespace: boolean;
+  stripInteractivePrompts?: boolean;
   answerKeyText?: string;
   answerKeyFiles?: string[];
   canvasAssignmentUrl?: string;
@@ -44,11 +159,30 @@ export interface ExecutionResult {
   compileSuccess: boolean;
   compileStderr: string;
   stdout: string;
+  rawStdout?: string;
+  cleanStdout?: string;
+  interactiveTranscript?: string;
   stderr: string;
   exitCode: number | null;
   timedOut: boolean;
   durationMs: number;
   executedAt: string;
+}
+
+export interface CanvasGradeSnapshot {
+  score: number | null;
+  grade: string | null;
+  gradeMatchesCurrentSubmission: boolean;
+  comments: string[];
+  syncedAt: string;
+}
+
+export interface FetchStudentCanvasSubmissionResponse {
+  found: boolean;
+  status?: 'NOT_FOUND';
+  message?: string;
+  missingRepoUrl?: boolean;
+  student?: StudentSubmission;
 }
 
 export interface StudentSubmission {
@@ -79,6 +213,8 @@ export interface StudentSubmission {
   customCliArgs?: string[] | null;
   execution: ExecutionResult | null;
   resubmissionDeadline: string | null;
+  webEval?: WebStudentEvaluation;
+  canvasGrade?: CanvasGradeSnapshot | null;
   score: number | null;
   comment: string;
   canvasSubmitted: boolean;
@@ -89,6 +225,8 @@ export interface AssignmentSummary {
   id: string;
   name: string;
   courseName?: string;
+  note?: string;
+  runnerType?: RunnerType;
   dueDate: string;
   maxScore: number;
   createdAt: string;
@@ -128,6 +266,44 @@ export interface CanvasSyncSummary {
   updatedCount: number;
   unmatchedStudentIds: string[];
   syncedAt: string;
+}
+
+export interface CanvasWebRepoCandidate {
+  repoUrl: string;
+  cloneUrl: string;
+  branchHint: string | null;
+  subfolderHint: string | null;
+  source: 'submission_url' | 'body' | 'comment' | 'attachment';
+}
+
+export type CanvasWebSubmissionPreviewStatus =
+  | 'SINGLE_REPO'
+  | 'MULTIPLE_LINKS'
+  | 'MISSING_URL'
+  | 'UNSUBMITTED';
+
+export interface CanvasWebSubmissionPreviewItem {
+  studentId: string;
+  studentName: string;
+  canvasUserId: string;
+  submittedAt: string | null;
+  isCanvasLate: boolean;
+  status: CanvasWebSubmissionPreviewStatus;
+  candidateRepoUrls: CanvasWebRepoCandidate[];
+  otherLinks: string[];
+  selectedRepoUrl: string | null;
+  hasMultipleRepoLinks: boolean;
+}
+
+export interface CanvasWebSubmissionsPreviewResponse {
+  students: CanvasWebSubmissionPreviewItem[];
+  summary: {
+    total: number;
+    singleRepo: number;
+    multipleLinks: number;
+    missingUrl: number;
+    unsubmitted: number;
+  };
 }
 
 export interface AppStatePayload {

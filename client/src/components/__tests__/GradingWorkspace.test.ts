@@ -5,8 +5,10 @@ import { formatDateTime24 } from '../../utils/deadline';
 import GradingWorkspace from '../GradingWorkspace.vue';
 
 const mockApi = vi.hoisted(() => ({
+  fetchStudentCanvasSubmission: vi.fn(),
   fetchStudentSource: vi.fn(),
   saveStudentSource: vi.fn(),
+  renameStudentFile: vi.fn(),
   updateStudentGrade: vi.fn(),
   rerunStudent: vi.fn(),
   markStudentFixing: vi.fn(),
@@ -601,5 +603,452 @@ describe('GradingWorkspace per-student display and save isolation', () => {
     await wrapper.setProps({ selectedStudentId: '692115022' });
     await flushPromises();
     expect(wrapper.find('[data-testid="written-missing-state"]').exists()).toBe(true);
+  });
+
+  it('defaults to Clean Output diff, toggles to Raw Stdout, and shows Interactive Input / Terminal Transcript tab', async () => {
+    const prompt = '$> Enter the numbers: ';
+    const finalLine = '$> Sorted array is: [25, 12, 4, 4, 2, 0, -3, -7, -10]';
+    const rawStdout = `${prompt.repeat(3)}${finalLine}`;
+    const transcript = [
+      '$> Enter the numbers: 4',
+      '$> Enter the numbers: -3',
+      '$> Enter the numbers: <Enter>',
+      finalLine,
+    ].join('\n');
+
+    const interactiveAssignment: AssignmentConfig = {
+      ...ASSIGNMENT,
+      stdinInput: '4\n-3\n\n',
+      expectedOutput: finalLine,
+      stripInteractivePrompts: true,
+    };
+
+    const student = makeStudent({
+      studentId: '692115099',
+      studentName: 'Interactive Student',
+      status: 'CORRECT',
+      score: 10,
+      javaFiles: ['Main.java'],
+      imageFiles: [],
+      execution: {
+        compileSuccess: true,
+        compileStderr: '',
+        stdout: rawStdout,
+        rawStdout,
+        cleanStdout: finalLine,
+        interactiveTranscript: transcript,
+        stderr: '',
+        exitCode: 0,
+        timedOut: false,
+        durationMs: 42,
+        executedAt: '2026-12-27T00:00:00.000Z',
+      },
+    });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: interactiveAssignment,
+        students: [student],
+        selectedStudentId: '692115099',
+      },
+    });
+    await flushPromises();
+
+    // Default Clean Output mode hides repeated prompt prefix from diff
+    expect(wrapper.find('[data-testid="stdout-mode-clean"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="stdout-mode-raw"]').exists()).toBe(true);
+    expect(wrapper.text()).not.toContain('$> Enter the numbers: $> Enter the numbers: ');
+    expect(wrapper.text()).toContain(finalLine);
+
+    // Toggle to Raw Stdout shows mashed prompt text
+    await wrapper.get('[data-testid="stdout-mode-raw"]').trigger('click');
+    expect(wrapper.text()).toContain('$> Enter the numbers: $> Enter the numbers: ');
+
+    // Open Interactive Input / Terminal Transcript tab
+    await wrapper.get('[data-testid="tab-transcript"]').trigger('click');
+    const panel = wrapper.get('[data-testid="transcript-panel"]');
+    expect(panel.text()).toContain('Fed stdin Input (3 lines)');
+    expect(panel.text()).toContain('<Enter>');
+    expect(wrapper.get('[data-testid="transcript-output"]').text()).toBe(transcript);
+  });
+
+  it('separates legacy execution records lacking cleanStdout immediately via client fallback', async () => {
+    const prompt = '$> Enter the numbers: ';
+    const finalLine = '$> Sorted array is: [25, 12, 4, 4, 2, 0, -3, -7, -10]';
+    const rawStdout = `${prompt.repeat(4)}${finalLine}\r\n`;
+
+    const legacyAssignment: AssignmentConfig = {
+      ...ASSIGNMENT,
+      stdinInput: '4\n-3\n25\n ',
+      expectedOutput: finalLine,
+      stripInteractivePrompts: undefined,
+    };
+
+    const legacyStudent = makeStudent({
+      studentId: '692115031',
+      studentName: 'Legacy Student',
+      status: 'PENDING',
+      score: null,
+      javaFiles: ['Tutorial3.java'],
+      imageFiles: [],
+      execution: {
+        compileSuccess: true,
+        compileStderr: '',
+        stdout: rawStdout,
+        stderr: '',
+        exitCode: 0,
+        timedOut: false,
+        durationMs: 173,
+        executedAt: '2026-12-27T12:21:10.700Z',
+      },
+    });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: legacyAssignment,
+        students: [legacyStudent],
+        selectedStudentId: '692115031',
+      },
+    });
+    await flushPromises();
+
+    // Default Clean Output strips repeated prompts even on legacy execution objects
+    expect(wrapper.text()).not.toContain('$> Enter the numbers: $> Enter the numbers: ');
+    expect(wrapper.text()).toContain(finalLine);
+
+    // Switching to Raw Stdout shows the original mashed output
+    await wrapper.get('[data-testid="stdout-mode-raw"]').trigger('click');
+    expect(wrapper.text()).toContain('$> Enter the numbers: $> Enter the numbers: ');
+
+    // Transcript tab displays <Enter> for whitespace-only trailing stdin line and reconstructed transcript
+    await wrapper.get('[data-testid="tab-transcript"]').trigger('click');
+    expect(wrapper.get('[data-testid="transcript-panel"]').text()).toContain('<Enter>');
+    expect(wrapper.get('[data-testid="transcript-output"]').text()).toBe(
+      [
+        '$> Enter the numbers: 4',
+        '$> Enter the numbers: -3',
+        '$> Enter the numbers: 25',
+        '$> Enter the numbers: <Enter>',
+        finalLine,
+      ].join('\n')
+    );
+  });
+
+  it('supports inline .java file rename with Escape cancel, error display, and success refresh', async () => {
+    const initialStudent = makeStudent({
+      studentId: '692115055',
+      studentName: 'Rename Student',
+      status: 'COMPILE_ERROR',
+      score: null,
+      javaFiles: ['Tutorial3(1).java'],
+      imageFiles: [],
+    });
+    const renamedStudent = makeStudent({
+      ...initialStudent,
+      status: 'CORRECT',
+      score: 10,
+      javaFiles: ['Tutorial3.java'],
+      selectedMainClass: 'Tutorial3',
+      detectedMainClasses: ['Tutorial3'],
+    });
+
+    mockApi.fetchStudentSource.mockResolvedValue({
+      file: 'Tutorial3(1).java',
+      content: 'public class Tutorial3 {}',
+    });
+    mockApi.renameStudentFile
+      .mockRejectedValueOnce(new Error('Invalid filename: path separators and ".." are not allowed.'))
+      .mockResolvedValueOnce({
+        student: renamedStudent,
+        oldFile: 'Tutorial3(1).java',
+        newFile: 'Tutorial3.java',
+      });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: ASSIGNMENT,
+        students: [initialStudent],
+        selectedStudentId: '692115055',
+      },
+    });
+    await flushPromises();
+
+    // Open inline rename and cancel with Escape
+    await wrapper.get('[data-testid="rename-file-btn"]').trigger('click');
+    const cancelInput = wrapper.get('[data-testid="rename-file-input"]');
+    expect((cancelInput.element as HTMLInputElement).value).toBe('Tutorial3(1).java');
+    await cancelInput.trigger('keydown', { key: 'Escape' });
+    expect(wrapper.find('[data-testid="rename-file-input"]').exists()).toBe(false);
+
+    // Invalid rename shows inline error banner
+    await wrapper.get('[data-testid="rename-file-btn"]').trigger('click');
+    await wrapper.get('[data-testid="rename-file-input"]').setValue('../hack.java');
+    await wrapper.get('[data-testid="rename-file-confirm"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-testid="rename-error"]').text()).toContain('Invalid filename');
+
+    // Valid rename calls API, emits updated student, and updates tab label
+    await wrapper.get('[data-testid="rename-file-input"]').setValue('Tutorial3');
+    await wrapper.get('[data-testid="rename-file-confirm"]').trigger('click');
+    await flushPromises();
+
+    expect(mockApi.renameStudentFile).toHaveBeenLastCalledWith(
+      ASSIGNMENT.id,
+      '692115055',
+      'Tutorial3(1).java',
+      'Tutorial3'
+    );
+    const emitted = wrapper.emitted('student-updated');
+    expect(emitted).toBeTruthy();
+    expect((emitted![0][0] as StudentSubmission).javaFiles).toEqual(['Tutorial3.java']);
+    expect(wrapper.find('[data-testid="rename-file-input"]').exists()).toBe(false);
+  });
+
+  it('copies single-file Java code directly, shows Copied! status, and resets after 2s', async () => {
+    vi.useFakeTimers();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const singleCode = 'public class Main {\n  public static void main(String[] a) {}\n}';
+    mockApi.fetchStudentSource.mockResolvedValue({ file: 'Main.java', content: singleCode });
+
+    const student = makeStudent({
+      studentId: '692115070',
+      studentName: 'Single File Student',
+      javaFiles: ['Main.java'],
+      imageFiles: [],
+    });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: ASSIGNMENT,
+        students: [student],
+        selectedStudentId: '692115070',
+      },
+    });
+    await flushPromises();
+
+    const btn = wrapper.get('[data-testid="copy-all-code-btn"]');
+    expect(btn.text()).toBe('Copy All Code');
+    expect((btn.element as HTMLButtonElement).disabled).toBe(false);
+
+    await btn.trigger('click');
+    await flushPromises();
+
+    expect(writeText).toHaveBeenCalledWith(singleCode);
+    expect(btn.text()).toContain('Copied! (3 lines)');
+
+    vi.advanceTimersByTime(2000);
+    await flushPromises();
+    expect(btn.text()).toBe('Copy All Code');
+
+    vi.useRealTimers();
+  });
+
+  it('fetches unopened files in parallel for multi-file Copy All Code and reuses cache', async () => {
+    vi.useFakeTimers();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const mainCode = 'public class Main {\n  Helper h = new Helper();\n}';
+    const helperCode = 'class Helper {\n  int x = 1;\n}';
+    mockApi.fetchStudentSource.mockImplementation((_asg, _sid, file: string) => {
+      if (file === 'Main.java') return Promise.resolve({ file, content: mainCode });
+      return Promise.resolve({ file, content: helperCode });
+    });
+
+    const student = makeStudent({
+      studentId: '692115071',
+      studentName: 'Multi File Student',
+      javaFiles: ['Main.java', 'Helper.java'],
+      imageFiles: [],
+    });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: ASSIGNMENT,
+        students: [student],
+        selectedStudentId: '692115071',
+      },
+    });
+    await flushPromises();
+
+    // Only Main.java was fetched when opening the student
+    expect(mockApi.fetchStudentSource).toHaveBeenCalledTimes(1);
+    const btn = wrapper.get('[data-testid="copy-all-code-btn"]');
+    expect(btn.text()).toBe('Copy All Code (2)');
+
+    await btn.trigger('click');
+    await flushPromises();
+
+    // Only Helper.java should be fetched on copy (Main.java reused from cache)
+    expect(mockApi.fetchStudentSource).toHaveBeenCalledTimes(2);
+    expect(mockApi.fetchStudentSource).toHaveBeenLastCalledWith(
+      ASSIGNMENT.id,
+      '692115071',
+      'Helper.java'
+    );
+    expect(writeText).toHaveBeenCalledWith(
+      `// ==================== Main.java ====================\n${mainCode}\n\n` +
+        `// ==================== Helper.java ====================\n${helperCode}`
+    );
+    expect(btn.text()).toContain('Copied! (2 files, 6 lines)');
+
+    vi.useRealTimers();
+  });
+
+  it('disables Copy All Code with 0 .java files, shows Copy Failed on error, and resets on student switch', async () => {
+    vi.useFakeTimers();
+    const writeText = vi.fn().mockRejectedValue(new Error('denied'));
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    mockApi.fetchStudentSource.mockResolvedValue({ file: 'Main.java', content: 'class Main {}' });
+
+    const withJava = makeStudent({
+      studentId: '692115072',
+      studentName: 'Has Java',
+      javaFiles: ['Main.java'],
+      imageFiles: [],
+    });
+    const noJava = makeStudent({
+      studentId: '692115073',
+      studentName: 'No Java',
+      javaFiles: [],
+      imageFiles: ['shot.png'],
+    });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: ASSIGNMENT,
+        students: [withJava, noJava],
+        selectedStudentId: '692115073',
+      },
+    });
+    await flushPromises();
+
+    // Disabled when student has 0 .java files
+    const btn = wrapper.get('[data-testid="copy-all-code-btn"]');
+    expect((btn.element as HTMLButtonElement).disabled).toBe(true);
+
+    // Switch to student with Java and trigger clipboard failure
+    await wrapper.setProps({ selectedStudentId: '692115072' });
+    await flushPromises();
+    expect((btn.element as HTMLButtonElement).disabled).toBe(false);
+
+    await btn.trigger('click');
+    await flushPromises();
+    expect(btn.text()).toContain('Copy Failed');
+
+    // Switching back clears error status immediately
+    await wrapper.setProps({ selectedStudentId: '692115073' });
+    await flushPromises();
+    expect(btn.text()).toBe('Copy All Code');
+
+    // Re-trigger error and confirm auto-reset after 2.5s
+    await wrapper.setProps({ selectedStudentId: '692115072' });
+    await flushPromises();
+    await btn.trigger('click');
+    await flushPromises();
+    expect(btn.text()).toContain('Copy Failed');
+
+    vi.advanceTimersByTime(2500);
+    await flushPromises();
+    expect(btn.text()).toBe('Copy All Code');
+
+    vi.useRealTimers();
+  });
+
+  it('renders Fetch Student Submission on MISSING students, handles NOT_FOUND & found, and disables when not Canvas-linked', async () => {
+    const missingStudent = makeStudent({
+      studentId: '692115099',
+      studentName: 'Missing Learner',
+      status: 'MISSING',
+      javaFiles: [],
+      imageFiles: [],
+      execution: null,
+      submittedAt: null,
+    });
+
+    // 1) Non-Canvas assignment -> button disabled with tooltip
+    const nonCanvasWrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: ASSIGNMENT,
+        students: [missingStudent],
+        selectedStudentId: '692115099',
+      },
+    });
+    await flushPromises();
+    const disabledBtn = nonCanvasWrapper.get('[data-testid="fetch-student-submission-btn"]');
+    expect(disabledBtn.attributes('disabled')).toBeDefined();
+    expect(disabledBtn.attributes('title')).toBe(
+      'Available only for assignments pulled from Mango Canvas.'
+    );
+
+    // 2) Canvas-linked assignment -> click -> NOT_FOUND -> click again -> found & emits student-updated
+    const canvasAssignment: AssignmentConfig = {
+      ...ASSIGNMENT,
+      canvasCourseId: '321',
+      canvasAssignmentId: '654',
+      canvasAssignmentUrl: 'https://mango-cmu.instructure.com/courses/321/assignments/654',
+    };
+    const fetchedLateStudent = makeStudent({
+      studentId: '692115099',
+      studentName: 'Missing Learner',
+      status: 'CORRECT',
+      isCanvasLate: true,
+      latePenaltyTier: 'WEEK_1',
+      score: 7.5,
+      javaFiles: ['Main.java'],
+      submittedAt: '2026-12-12T10:00:00.000Z',
+      submittedAtSource: 'canvas_api',
+    });
+
+    mockApi.fetchStudentCanvasSubmission
+      .mockResolvedValueOnce({
+        found: false,
+        status: 'NOT_FOUND',
+        message: 'Submission not found on Mango Canvas.',
+      })
+      .mockResolvedValueOnce({
+        found: true,
+        student: fetchedLateStudent,
+      });
+    mockApi.fetchStudentSource.mockResolvedValue({ file: 'Main.java', content: 'class Main {}' });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: canvasAssignment,
+        students: [missingStudent],
+        selectedStudentId: '692115099',
+      },
+    });
+    await flushPromises();
+
+    const btn = wrapper.get('[data-testid="fetch-student-submission-btn"]');
+    expect(btn.attributes('disabled')).toBeUndefined();
+
+    // First click -> Not found
+    await btn.trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-testid="fetch-canvas-notice"]').text()).toContain(
+      'Not found — student has not submitted on Mango Canvas yet.'
+    );
+
+    // Second click -> Found late submission
+    await btn.trigger('click');
+    await flushPromises();
+    expect(wrapper.emitted('student-updated')?.[0]?.[0]).toEqual(fetchedLateStudent);
+    expect(wrapper.get('[data-testid="fetch-canvas-notice"]').text()).toContain(
+      'Late submission fetched from Mango Canvas.'
+    );
   });
 });

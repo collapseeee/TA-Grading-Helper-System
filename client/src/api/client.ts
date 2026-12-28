@@ -1,13 +1,24 @@
 import type {
+  ActivePreviewInfo,
   AppStatePayload,
+  AssignmentConfig,
+  AssignmentSummary,
   AssignmentType,
   CanvasAssignmentSummary,
   CanvasCourseSummary,
   CanvasSyncSummary,
   CanvasTokenStatus,
+  CanvasWebSubmissionsPreviewResponse,
+  CourseRosterSummary,
+  ExplanationStatus,
+  FetchStudentCanvasSubmissionResponse,
   LatePenaltyTier,
+  NpmScriptStep,
+  RubricCriterion,
+  StorageUsageStats,
   StudentSubmission,
   SubmissionStatus,
+  WebAssignmentConfig,
 } from '../types';
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -17,7 +28,14 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     const message =
       (data && typeof data.error === 'string' && data.error) ||
       `Request failed (${res.status})`;
-    throw new Error(message);
+    const err = new Error(message) as Error & { logs?: string; exitCode?: number | null };
+    if (data && typeof data.logs === 'string' && data.logs) {
+      err.logs = data.logs;
+    }
+    if (data && (typeof data.exitCode === 'number' || data.exitCode === null)) {
+      err.exitCode = data.exitCode;
+    }
+    throw err;
   }
   return data as T;
 }
@@ -55,6 +73,7 @@ export interface SetupPayload {
   stdinInput: string;
   timeoutMs: number;
   normalizeWhitespace: boolean;
+  stripInteractivePrompts?: boolean;
   canvasAssignmentUrl?: string;
   answerKeyText?: string;
   answerKeyFiles?: File[];
@@ -75,6 +94,7 @@ export interface SetupCanvasPayload {
   stdinInput: string;
   timeoutMs: number;
   normalizeWhitespace: boolean;
+  stripInteractivePrompts?: boolean;
   answerKeyText?: string;
   answerKeyFiles?: File[];
   canvasAssignmentUrl: string;
@@ -100,6 +120,9 @@ export function setupAssignment(payload: SetupPayload): Promise<AppStatePayload>
   form.append('stdinInput', payload.stdinInput);
   form.append('timeoutMs', String(payload.timeoutMs));
   form.append('normalizeWhitespace', String(payload.normalizeWhitespace));
+  if (typeof payload.stripInteractivePrompts === 'boolean') {
+    form.append('stripInteractivePrompts', String(payload.stripInteractivePrompts));
+  }
   if (payload.canvasAssignmentUrl && payload.canvasAssignmentUrl.trim()) {
     form.append('canvasAssignmentUrl', payload.canvasAssignmentUrl.trim());
   }
@@ -143,6 +166,7 @@ export interface UpdateAssignmentPayload {
   stdinInput: string;
   timeoutMs: number;
   normalizeWhitespace: boolean;
+  stripInteractivePrompts?: boolean;
   answerKeyText?: string;
   rerunAll?: boolean;
 }
@@ -157,6 +181,20 @@ export function updateAssignment(
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function updateAssignmentNote(
+  assignmentId: string,
+  note: string
+): Promise<{ assignment: AssignmentConfig; summary: AssignmentSummary }> {
+  return requestJson<{ assignment: AssignmentConfig; summary: AssignmentSummary }>(
+    `/api/assignments/${encodeURIComponent(assignmentId)}/note`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ note }),
     }
   );
 }
@@ -238,6 +276,9 @@ export function setupCanvasAssignment(payload: SetupCanvasPayload): Promise<AppS
   form.append('stdinInput', payload.stdinInput);
   form.append('timeoutMs', String(payload.timeoutMs));
   form.append('normalizeWhitespace', String(payload.normalizeWhitespace));
+  if (typeof payload.stripInteractivePrompts === 'boolean') {
+    form.append('stripInteractivePrompts', String(payload.stripInteractivePrompts));
+  }
   form.append('canvasAssignmentUrl', payload.canvasAssignmentUrl);
   if (payload.apiToken && payload.apiToken.trim()) {
     form.append('apiToken', payload.apiToken.trim());
@@ -310,6 +351,20 @@ export function syncCanvasSubmissions(
   );
 }
 
+export function fetchStudentCanvasSubmission(
+  assignmentId: string,
+  studentId: string
+): Promise<FetchStudentCanvasSubmissionResponse> {
+  return requestJson<FetchStudentCanvasSubmissionResponse>(
+    `/api/assignments/${encodeURIComponent(assignmentId)}/students/${encodeURIComponent(
+      studentId
+    )}/fetch-canvas-submission`,
+    {
+      method: 'POST',
+    }
+  );
+}
+
 export function fetchStudentSource(
   assignmentId: string,
   studentId: string,
@@ -334,6 +389,22 @@ export function saveStudentSource(
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ assignmentId, file, content }),
+    }
+  );
+}
+
+export function renameStudentFile(
+  assignmentId: string,
+  studentId: string,
+  oldFile: string,
+  newName: string
+): Promise<{ student: StudentSubmission; oldFile: string; newFile: string }> {
+  return requestJson<{ student: StudentSubmission; oldFile: string; newFile: string }>(
+    `/api/students/${encodeURIComponent(studentId)}/files/rename`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ assignmentId, oldFile, newName }),
     }
   );
 }
@@ -403,6 +474,9 @@ export function updateStudentGrade(
     comment?: string;
     canvasSubmitted?: boolean;
     latePenaltyTier?: LatePenaltyTier;
+    rubricScores?: Record<string, number | null>;
+    explanationStatus?: ExplanationStatus;
+    excelChecked?: boolean;
   }
 ): Promise<{ student: StudentSubmission }> {
   return requestJson<{ student: StudentSubmission }>(
@@ -432,3 +506,235 @@ export function getStudentFileUrl(
 export function getAnswerKeyFileUrl(assignmentId: string, fileName: string): string {
   return `/files/${encodeURIComponent(assignmentId)}/answer-key/${encodeURIComponent(fileName)}`;
 }
+
+// ============================================================
+// Web Dev (GitHub Repo) Evaluation API
+// ============================================================
+
+export function fetchCourseRosters(): Promise<{ courses: CourseRosterSummary[] }> {
+  return requestJson<{ courses: CourseRosterSummary[] }>('/api/courses');
+}
+
+export interface SetupWebPayload {
+  name: string;
+  courseId: string;
+  courseName?: string;
+  labKeyword: string;
+  labStartDate: string;
+  dueDate: string;
+  lateDeadline: string;
+  minCommits: number;
+  pipelineCommands: NpmScriptStep[];
+  previewCommand: string;
+  autoCleanupNodeModules: boolean;
+  rubric: RubricCriterion[];
+  submissionZip?: File | null;
+  rosterCsv?: File | null;
+  reuseCourseId?: string;
+  webSourceMode?: 'zip' | 'csv' | 'reuse' | 'canvas';
+  canvasBaseUrl?: string;
+  canvasCourseId?: string;
+  canvasAssignmentId?: string;
+  canvasAssignmentUrl?: string;
+  repoOverrides?: Record<string, string>;
+}
+
+export function setupWebAssignment(payload: SetupWebPayload): Promise<AppStatePayload> {
+  const form = new FormData();
+  form.append('name', payload.name);
+  form.append('courseId', payload.courseId);
+  if (payload.courseName) form.append('courseName', payload.courseName);
+  form.append('labKeyword', payload.labKeyword);
+  form.append('labStartDate', payload.labStartDate);
+  form.append('dueDate', payload.dueDate);
+  form.append('lateDeadline', payload.lateDeadline);
+  form.append('minCommits', String(payload.minCommits));
+  form.append('pipelineCommands', JSON.stringify(payload.pipelineCommands));
+  form.append('previewCommand', payload.previewCommand);
+  form.append('autoCleanupNodeModules', String(payload.autoCleanupNodeModules));
+  form.append('rubric', JSON.stringify(payload.rubric));
+  if (payload.webSourceMode) {
+    form.append('webSourceMode', payload.webSourceMode);
+  }
+  if (payload.webSourceMode === 'canvas') {
+    if (payload.canvasBaseUrl) form.append('canvasBaseUrl', payload.canvasBaseUrl);
+    if (payload.canvasCourseId) form.append('canvasCourseId', payload.canvasCourseId);
+    if (payload.canvasAssignmentId) form.append('canvasAssignmentId', payload.canvasAssignmentId);
+    if (payload.canvasAssignmentUrl) form.append('canvasAssignmentUrl', payload.canvasAssignmentUrl);
+    if (payload.repoOverrides && Object.keys(payload.repoOverrides).length > 0) {
+      form.append('repoOverrides', JSON.stringify(payload.repoOverrides));
+    }
+  } else if (payload.submissionZip) {
+    form.append('submissionZip', payload.submissionZip);
+  } else if (payload.rosterCsv) {
+    form.append('rosterCsv', payload.rosterCsv);
+  } else if (payload.reuseCourseId) {
+    form.append('reuseCourseId', payload.reuseCourseId);
+  }
+  return requestJson<AppStatePayload>('/api/setup/web', {
+    method: 'POST',
+    body: form,
+  });
+}
+
+export function fetchCanvasWebSubmissionsPreview(params: {
+  courseId: string;
+  assignmentId: string;
+  baseUrl?: string;
+  localCourseId?: string;
+  labKeyword?: string;
+}): Promise<CanvasWebSubmissionsPreviewResponse> {
+  const qs = new URLSearchParams();
+  if (params.baseUrl) qs.set('baseUrl', params.baseUrl);
+  if (params.localCourseId) qs.set('localCourseId', params.localCourseId);
+  if (params.labKeyword) qs.set('labKeyword', params.labKeyword);
+  const query = qs.toString();
+  return requestJson<CanvasWebSubmissionsPreviewResponse>(
+    `/api/canvas/courses/${encodeURIComponent(params.courseId)}/assignments/${encodeURIComponent(
+      params.assignmentId
+    )}/web-submissions${query ? `?${query}` : ''}`
+  );
+}
+
+export function pullWebAssignmentRepos(assignmentId: string): Promise<AppStatePayload> {
+  return requestJson<AppStatePayload>(
+    `/api/assignments/${encodeURIComponent(assignmentId)}/pull-repos`,
+    { method: 'POST' }
+  );
+}
+
+export function updateWebStudentSubfolder(
+  assignmentId: string,
+  studentId: string,
+  subfolder: string
+): Promise<{ student: StudentSubmission }> {
+  return requestJson<{ student: StudentSubmission }>(
+    `/api/assignments/${encodeURIComponent(assignmentId)}/students/${encodeURIComponent(
+      studentId
+    )}/subfolder`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ subfolder }),
+    }
+  );
+}
+
+export function runWebStudentScripts(
+  assignmentId: string,
+  studentId: string
+): Promise<{ student: StudentSubmission }> {
+  return requestJson<{ student: StudentSubmission }>(
+    `/api/assignments/${encodeURIComponent(assignmentId)}/students/${encodeURIComponent(
+      studentId
+    )}/run-scripts`,
+    { method: 'POST' }
+  );
+}
+
+export function runAllWebScripts(
+  assignmentId: string,
+  cleanupAfterEach = true
+): Promise<{ state: AppStatePayload; usage: StorageUsageStats }> {
+  return requestJson<{ state: AppStatePayload; usage: StorageUsageStats }>(
+    `/api/assignments/${encodeURIComponent(assignmentId)}/run-all-scripts`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cleanupAfterEach }),
+    }
+  );
+}
+
+export function getWebStudentLogStreamUrl(assignmentId: string, studentId: string): string {
+  return `/api/assignments/${encodeURIComponent(assignmentId)}/students/${encodeURIComponent(
+    studentId
+  )}/logs/stream`;
+}
+
+export function fetchPreviewStatus(): Promise<{ preview: ActivePreviewInfo | null }> {
+  return requestJson<{ preview: ActivePreviewInfo | null }>('/api/preview/status');
+}
+
+export function startWebPreview(
+  assignmentId: string,
+  studentId: string
+): Promise<{ preview: ActivePreviewInfo }> {
+  return requestJson<{ preview: ActivePreviewInfo }>('/api/preview/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ assignmentId, studentId }),
+  });
+}
+
+export function stopWebPreview(): Promise<{ ok: boolean; preview: null }> {
+  return requestJson<{ ok: boolean; preview: null }>('/api/preview/stop', {
+    method: 'POST',
+  });
+}
+
+export function fetchStorageUsage(): Promise<StorageUsageStats> {
+  return requestJson<StorageUsageStats>('/api/storage/usage');
+}
+
+export function purgeAssignmentNodeModules(
+  assignmentId: string
+): Promise<{ freedBytes: number; purgedCount: number; usage: StorageUsageStats; state: AppStatePayload }> {
+  return requestJson<{
+    freedBytes: number;
+    purgedCount: number;
+    usage: StorageUsageStats;
+    state: AppStatePayload;
+  }>(`/api/assignments/${encodeURIComponent(assignmentId)}/purge-node-modules`, {
+    method: 'POST',
+  });
+}
+
+export function fetchWebFiles(
+  assignmentId: string,
+  studentId: string,
+  subfolder: string
+): Promise<{ files: string[] }> {
+  return requestJson<{ files: string[] }>(
+    `/api/assignments/${encodeURIComponent(assignmentId)}/students/${encodeURIComponent(
+      studentId
+    )}/web-files?subfolder=${encodeURIComponent(subfolder)}`
+  );
+}
+
+export function fetchWebFileContent(
+  assignmentId: string,
+  studentId: string,
+  file: string
+): Promise<{ file: string; content: string }> {
+  return requestJson<{ file: string; content: string }>(
+    `/api/assignments/${encodeURIComponent(assignmentId)}/students/${encodeURIComponent(
+      studentId
+    )}/web-file?file=${encodeURIComponent(file)}`
+  );
+}
+
+export function fetchWebReadme(
+  assignmentId: string,
+  studentId: string,
+  subfolder: string
+): Promise<{ readmePath: string | null; content: string; hasImages: boolean }> {
+  return requestJson<{ readmePath: string | null; content: string; hasImages: boolean }>(
+    `/api/assignments/${encodeURIComponent(assignmentId)}/students/${encodeURIComponent(
+      studentId
+    )}/readme?subfolder=${encodeURIComponent(subfolder)}`
+  );
+}
+
+export function getWebRepoAssetUrl(courseId: string, studentId: string, relPath: string): string {
+  const safePath = relPath
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')
+    .split('/')
+    .filter(Boolean)
+    .map(encodeURIComponent)
+    .join('/');
+  return `/files/web-repos/${encodeURIComponent(courseId)}/${encodeURIComponent(studentId)}/${safePath}`;
+}
+
+export type { WebAssignmentConfig };
