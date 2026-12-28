@@ -11,6 +11,7 @@ import type {
   CanvasWebSubmissionsPreviewResponse,
   CourseRosterSummary,
   ExplanationStatus,
+  FetchStudentCanvasSubmissionResponse,
   LatePenaltyTier,
   NpmScriptStep,
   RubricCriterion,
@@ -346,6 +347,20 @@ export function syncCanvasSubmissions(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function fetchStudentCanvasSubmission(
+  assignmentId: string,
+  studentId: string
+): Promise<FetchStudentCanvasSubmissionResponse> {
+  return requestJson<FetchStudentCanvasSubmissionResponse>(
+    `/api/assignments/${encodeURIComponent(assignmentId)}/students/${encodeURIComponent(
+      studentId
+    )}/fetch-canvas-submission`,
+    {
+      method: 'POST',
     }
   );
 }

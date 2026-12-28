@@ -19,13 +19,16 @@ import {
   Loader2,
   Pencil,
   Play,
+  RefreshCw,
   RotateCcw,
   Save,
   SlidersHorizontal,
   Terminal,
+  UserX,
   X,
 } from 'lucide-vue-next';
 import {
+  fetchStudentCanvasSubmission,
   fetchStudentSource,
   getStudentFileUrl,
   markStudentFixing,
@@ -80,6 +83,68 @@ function isVerifiedSubmittedAt(student: StudentSubmission): boolean {
 
 const searchQuery = ref('');
 const activeFilter = ref<SidebarFilter>('all');
+
+const isCanvasLinked = computed(() =>
+  Boolean(
+    (props.assignment.canvasCourseId && props.assignment.canvasAssignmentId) ||
+      props.assignment.canvasAssignmentUrl
+  )
+);
+const fetchingCanvasSub = ref(false);
+const fetchCanvasNotice = ref<{
+  kind: 'found' | 'not-found' | 'warning' | 'error';
+  text: string;
+} | null>(null);
+
+async function handleFetchStudentSubmission() {
+  const student = currentStudent.value;
+  if (!student || !isCanvasLinked.value || fetchingCanvasSub.value) return;
+  fetchingCanvasSub.value = true;
+  fetchCanvasNotice.value = null;
+  try {
+    const res = await fetchStudentCanvasSubmission(
+      props.assignment.id,
+      student.studentId
+    );
+    if (!res.found || !res.student) {
+      fetchCanvasNotice.value = {
+        kind: 'not-found',
+        text: 'Not found — student has not submitted on Mango Canvas yet.',
+      };
+      return;
+    }
+
+    emit('student-updated', res.student);
+    if (res.missingRepoUrl) {
+      fetchCanvasNotice.value = {
+        kind: 'warning',
+        text:
+          res.message ||
+          'Submission found on Mango, but no GitHub repository URL was detected.',
+      };
+    } else {
+      fetchCanvasNotice.value = {
+        kind: 'found',
+        text: res.student.isCanvasLate
+          ? 'Late submission fetched from Mango Canvas.'
+          : 'Submission fetched from Mango Canvas.',
+      };
+    }
+
+    if (!isWrittenAssignment.value && res.student.javaFiles.length > 0) {
+      const first = res.student.javaFiles[0];
+      activeArtifactTab.value = `java:${first}`;
+      await loadJavaFile(res.student.studentId, first);
+    }
+  } catch (err) {
+    fetchCanvasNotice.value = {
+      kind: 'error',
+      text: (err as Error).message,
+    };
+  } finally {
+    fetchingCanvasSub.value = false;
+  }
+}
 
 const currentStudent = computed(
   () =>
@@ -369,6 +434,7 @@ watch(
       editingSource.value = false;
       renamingFile.value = null;
       renameError.value = '';
+      fetchCanvasNotice.value = null;
       resetCopyCodeState();
       sourceCache.value = {};
 
@@ -897,6 +963,23 @@ onBeforeUnmount(() => {
                 {{ currentStudent.execution.durationMs }}ms · exit
                 {{ currentStudent.execution.exitCode ?? '—' }}
               </span>
+              <button
+                v-if="currentStudent.status === 'MISSING'"
+                type="button"
+                data-testid="fetch-student-submission-header-btn"
+                class="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-300 hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                :disabled="!isCanvasLinked || fetchingCanvasSub"
+                :title="
+                  isCanvasLinked
+                    ? 'Check Mango Canvas for a newly uploaded or late submission'
+                    : 'Available only for assignments pulled from Mango Canvas.'
+                "
+                @click="handleFetchStudentSubmission"
+              >
+                <Loader2 v-if="fetchingCanvasSub" class="h-3 w-3 animate-spin" />
+                <RefreshCw v-else class="h-3 w-3" />
+                {{ fetchingCanvasSub ? 'Fetching...' : 'Fetch Submission' }}
+              </button>
               <span
                 v-if="currentStudent.attempt && currentStudent.attempt > 1"
                 class="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300"
@@ -1005,13 +1088,85 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <!-- Persistent Fetch Status Banner (visible after transitioning from MISSING) -->
+        <div
+          v-if="fetchCanvasNotice && currentStudent.status !== 'MISSING'"
+          data-testid="fetch-canvas-notice"
+          class="flex items-center justify-between gap-2 border-b px-4 py-2 text-xs font-medium"
+          :class="{
+            'border-emerald-500/30 bg-emerald-950/30 text-emerald-300': fetchCanvasNotice.kind === 'found',
+            'border-amber-500/30 bg-amber-950/30 text-amber-300': fetchCanvasNotice.kind === 'not-found' || fetchCanvasNotice.kind === 'warning',
+            'border-rose-500/30 bg-rose-950/30 text-rose-300': fetchCanvasNotice.kind === 'error',
+          }"
+        >
+          <span>{{ fetchCanvasNotice.text }}</span>
+          <button
+            type="button"
+            class="rounded p-0.5 opacity-70 hover:opacity-100"
+            @click="fetchCanvasNotice = null"
+          >
+            <X class="h-3.5 w-3.5" />
+          </button>
+        </div>
+
         <!-- Written / Handwriting Viewer -->
         <WrittenViewer
           v-if="isWrittenAssignment"
           :assignment="assignment"
           :student="currentStudent"
+          :can-fetch-canvas="isCanvasLinked"
+          :fetching-canvas-submission="fetchingCanvasSub"
+          :fetch-canvas-notice="fetchCanvasNotice"
           @open-settings="emit('open-settings')"
+          @fetch-student-submission="handleFetchStudentSubmission"
         />
+
+        <!-- Coding Missing Submission State -->
+        <div
+          v-else-if="currentStudent.status === 'MISSING'"
+          data-testid="coding-missing-state"
+          class="flex flex-1 flex-col items-center justify-center gap-3 bg-slate-950 p-8 text-center"
+        >
+          <div class="flex h-14 w-14 items-center justify-center rounded-2xl border border-zinc-700 bg-zinc-900 text-zinc-400">
+            <UserX class="h-7 w-7" />
+          </div>
+          <div class="space-y-1">
+            <h3 class="text-sm font-semibold text-slate-200">No Submission on Mango Canvas</h3>
+            <p class="max-w-md text-xs text-slate-400">
+              This student has not submitted files yet. Fetch directly from Mango Canvas to pull a late submission without recreating this assignment.
+            </p>
+          </div>
+          <div class="flex flex-col items-center gap-2">
+            <button
+              type="button"
+              data-testid="fetch-student-submission-btn"
+              class="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3.5 py-2 text-xs font-semibold text-amber-300 transition-colors hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+              :disabled="!isCanvasLinked || fetchingCanvasSub"
+              :title="
+                isCanvasLinked
+                  ? 'Check Mango Canvas for a newly uploaded or late submission'
+                  : 'Available only for assignments pulled from Mango Canvas.'
+              "
+              @click="handleFetchStudentSubmission"
+            >
+              <Loader2 v-if="fetchingCanvasSub" class="h-3.5 w-3.5 animate-spin" />
+              <RefreshCw v-else class="h-3.5 w-3.5" />
+              {{ fetchingCanvasSub ? 'Fetching from Mango...' : 'Fetch Student Submission' }}
+            </button>
+            <p
+              v-if="fetchCanvasNotice"
+              data-testid="fetch-canvas-notice"
+              class="max-w-md rounded-md px-2.5 py-1 text-xs font-medium"
+              :class="{
+                'bg-emerald-500/15 text-emerald-300': fetchCanvasNotice.kind === 'found',
+                'bg-amber-500/15 text-amber-300': fetchCanvasNotice.kind === 'not-found' || fetchCanvasNotice.kind === 'warning',
+                'bg-rose-500/15 text-rose-300': fetchCanvasNotice.kind === 'error',
+              }"
+            >
+              {{ fetchCanvasNotice.text }}
+            </p>
+          </div>
+        </div>
 
         <!-- Coding Diff + Code Inspection -->
         <template v-else>

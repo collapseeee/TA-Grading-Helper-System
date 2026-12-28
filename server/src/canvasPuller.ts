@@ -4,9 +4,10 @@ import {
   CanvasSyncError,
   type CanvasRemoteSubmission,
   downloadCanvasAttachmentSafe,
+  extractCanvasGradeSnapshot,
   fetchCanvasSubmissions,
 } from './canvasSync.js';
-import { resolveLatePenaltyTier } from './evaluator.js';
+import { resolveLatePenaltyTier, syncLateCommentNote } from './evaluator.js';
 import {
   classifyStudentAssets,
   detectArchiveMagic,
@@ -395,4 +396,185 @@ export async function pullCanvasAssignmentSubmissions(params: {
     submittedCount,
     missingCount,
   };
+}
+
+export async function ingestSingleCanvasSubmissionFiles(params: {
+  assignmentId: string;
+  studentId: string;
+  existingStudent: StudentSubmission;
+  remote: CanvasRemoteSubmission;
+  baseUrl: string;
+  courseId: string;
+  canvasAssignmentId: string;
+  apiToken: string;
+  assignmentType: AssignmentType;
+  dueDate: string;
+  fetchImpl?: typeof fetch;
+  maxAttachmentBytes?: number;
+  maxStudentTotalBytes?: number;
+}): Promise<{ student: StudentSubmission; warnings: string[] }> {
+  const { remote, studentId, existingStudent } = params;
+  const expectedCanvasOrigin = new URL(params.baseUrl).origin;
+  const maxStudentTotalBytes =
+    params.maxStudentTotalBytes ?? DEFAULT_MAX_STUDENT_TOTAL_BYTES;
+  const pulledAt = new Date().toISOString();
+  const warnings: string[] = [];
+
+  const canvasUserId = String(remote.user?.id ?? remote.user_id ?? existingStudent.canvasUserId ?? '');
+  const sisUserId = remote.user?.sis_user_id?.trim() || null;
+  const attachments = Array.isArray(remote.attachments) ? remote.attachments : [];
+  const plainTextBody =
+    typeof remote.body === 'string' && remote.body.trim()
+      ? stripHtmlToPlainText(remote.body)
+      : null;
+  const safeUrl = sanitizeSafeExternalUrl(remote.url);
+
+  const rawDir = getStudentRawDir(params.assignmentId, studentId);
+  await fs.rm(rawDir, { recursive: true, force: true });
+  await fs.mkdir(rawDir, { recursive: true });
+
+  const seenNames = new Set<string>();
+  const provenanceAttachments: ProvenanceAttachmentRecord[] = [];
+  const systemNotes: string[] = [];
+  let studentBytes = 0;
+
+  for (const att of attachments) {
+    const attId = String(att.id ?? '0');
+    let saveName = sanitizeAttachmentBaseName(att.display_name || att.filename, attId);
+    if (seenNames.has(saveName.toLowerCase())) {
+      saveName = `${attId}_${saveName}`;
+    }
+    seenNames.add(saveName.toLowerCase());
+
+    try {
+      const dl = await downloadCanvasAttachmentSafe({
+        url: att.url,
+        expectedCanvasOrigin,
+        apiToken: params.apiToken,
+        maxBytes: params.maxAttachmentBytes,
+        fetchImpl: params.fetchImpl,
+      });
+
+      studentBytes += dl.sizeBytes;
+      if (studentBytes > maxStudentTotalBytes) {
+        throw new CanvasSyncError(
+          `Total downloads for ${studentId} exceed ${Math.round(maxStudentTotalBytes / (1024 * 1024))} MB.`,
+          413
+        );
+      }
+
+      const isArchive =
+        isArchiveFilename(saveName) || detectArchiveMagic(dl.buffer) !== null;
+      if (isArchive) {
+        const ok = await extractArchiveBufferRecursively(dl.buffer, rawDir, saveName);
+        if (!ok) {
+          systemNotes.push(
+            `[System: Failed to extract archive "${saveName}" — archive may be corrupt, encrypted, or unsupported]`
+          );
+        }
+      } else {
+        await writeSafeFile(rawDir, saveName, dl.buffer);
+      }
+
+      provenanceAttachments.push({
+        attachmentId: attId,
+        originalDisplayName: att.display_name || att.filename || saveName,
+        savedRelPath: saveName,
+        sizeBytes: dl.sizeBytes,
+        contentType: dl.contentType,
+        sha256: dl.sha256,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Download failed';
+      warnings.push(`${studentId} (${saveName}): ${msg}`);
+      systemNotes.push(`[System: Failed to download "${saveName}": ${msg}]`);
+    }
+  }
+
+  await flattenRedundantFolders(rawDir);
+  if (params.assignmentType === 'coding') {
+    await normalizeCanvasJavaSuffixes(rawDir);
+  }
+
+  const assets = await classifyStudentAssets(rawDir);
+  const parsedSubTs = remote.submitted_at ? Date.parse(remote.submitted_at) : NaN;
+  const submittedAt = Number.isFinite(parsedSubTs)
+    ? new Date(parsedSubTs).toISOString()
+    : null;
+  const dueMs = Date.parse(params.dueDate);
+  const isCanvasLate =
+    Boolean(remote.late) ||
+    (Number.isFinite(dueMs) && Number.isFinite(parsedSubTs) && parsedSubTs > dueMs);
+  const secondsLate =
+    typeof remote.seconds_late === 'number' && Number.isFinite(remote.seconds_late)
+      ? remote.seconds_late
+      : Number.isFinite(dueMs) && Number.isFinite(parsedSubTs) && parsedSubTs > dueMs
+      ? Math.floor((parsedSubTs - dueMs) / 1000)
+      : null;
+
+  const latePenaltyTier = resolveLatePenaltyTier(
+    {
+      isCanvasLate,
+      submittedAt,
+      secondsLate,
+      latePenaltyTier: existingStudent.latePenaltyTier ?? 'NONE',
+      latePenaltyManual: existingStudent.latePenaltyManual,
+    },
+    params.dueDate
+  );
+
+  const canvasGrade = extractCanvasGradeSnapshot(remote, pulledAt);
+
+  const manifest: StudentProvenanceManifest = {
+    studentId,
+    canvasUserId,
+    sisUserId,
+    canvasCourseId: String(params.courseId),
+    canvasAssignmentId: String(params.canvasAssignmentId),
+    attempt: typeof remote.attempt === 'number' ? remote.attempt : null,
+    submissionType: remote.submission_type ?? null,
+    submittedAt,
+    late: isCanvasLate,
+    secondsLate,
+    groupId: remote.group?.id !== undefined ? String(remote.group.id) : null,
+    groupName: remote.group?.name?.trim() || null,
+    pulledAt,
+    attachments: provenanceAttachments,
+  };
+  await writeJsonAtomic(getStudentProvenancePath(params.assignmentId, studentId), manifest);
+
+  const baseComment = [existingStudent.comment?.trim() || '', ...systemNotes]
+    .filter(Boolean)
+    .join('\n');
+  const updatedComment = syncLateCommentNote(baseComment, latePenaltyTier);
+
+  const updated: StudentSubmission = {
+    ...existingStudent,
+    ...(canvasUserId ? { canvasUserId } : {}),
+    isCanvasLate,
+    latePenaltyTier,
+    submittedAt,
+    submittedAtSource: 'canvas_api',
+    secondsLate,
+    canvasGrade,
+    status: params.assignmentType === 'written' ? 'PENDING' : 'UNCOMPILED',
+    javaFiles: assets.javaFiles,
+    csvFiles: assets.csvFiles,
+    imageFiles: assets.imageFiles,
+    pdfFiles: assets.pdfFiles,
+    documentFiles: assets.documentFiles,
+    detectedMainClasses: [],
+    selectedMainClass: null,
+    submissionType: remote.submission_type ?? null,
+    submittedText: plainTextBody,
+    submittedUrl: safeUrl,
+    attempt: typeof remote.attempt === 'number' ? remote.attempt : null,
+    canvasGroupName: remote.group?.name?.trim() || null,
+    provenanceAvailable: true,
+    execution: null,
+    comment: updatedComment,
+    updatedAt: pulledAt,
+  };
+
+  return { student: updated, warnings };
 }

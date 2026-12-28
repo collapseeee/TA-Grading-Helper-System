@@ -355,6 +355,7 @@ export function createWebRouter(
         let entries: WebSubmissionEntry[] = [];
         let unparsedFiles: string[] = [];
         let linkedCanvasCourseId: string | undefined;
+        let linkedCanvasAssignmentId: string | undefined;
         let linkedCanvasAssignmentUrl: string | undefined;
 
         if (isCanvasSource) {
@@ -394,6 +395,7 @@ export function createWebRouter(
           }
 
           linkedCanvasCourseId = resolvedCourseId;
+          linkedCanvasAssignmentId = resolvedAssignmentId;
           linkedCanvasAssignmentUrl =
             linkedCanvasAssignmentUrl ||
             `${baseUrl}/courses/${encodeURIComponent(resolvedCourseId)}/assignments/${encodeURIComponent(resolvedAssignmentId)}`;
@@ -537,6 +539,7 @@ export function createWebRouter(
           name,
           courseName,
           ...(linkedCanvasCourseId ? { canvasCourseId: linkedCanvasCourseId } : {}),
+          ...(linkedCanvasAssignmentId ? { canvasAssignmentId: linkedCanvasAssignmentId } : {}),
           ...(linkedCanvasAssignmentUrl ? { canvasAssignmentUrl: linkedCanvasAssignmentUrl } : {}),
           ...(isCanvasSource ? { canvasSyncedAt: now } : {}),
           assignmentType: 'coding',

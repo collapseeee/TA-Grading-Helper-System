@@ -12,6 +12,7 @@ import {
   KeyRound,
   Loader2,
   Pencil,
+  RefreshCw,
   RotateCcw,
   RotateCw,
   Rows2,
@@ -28,10 +29,17 @@ import type { AssignmentConfig, StudentSubmission } from '../types';
 const props = defineProps<{
   assignment: AssignmentConfig;
   student: StudentSubmission;
+  canFetchCanvas?: boolean;
+  fetchingCanvasSubmission?: boolean;
+  fetchCanvasNotice?: {
+    kind: 'found' | 'not-found' | 'warning' | 'error';
+    text: string;
+  } | null;
 }>();
 
 const emit = defineEmits<{
   (e: 'open-settings'): void;
+  (e: 'fetch-student-submission'): void;
 }>();
 
 // ---- Answer Key Text & Uploaded Media ----
@@ -292,6 +300,36 @@ function fileUrl(relPath: string): string {
             <h3 class="text-sm font-semibold text-slate-200">No Submission on Mango Canvas</h3>
             <p class="max-w-md text-xs text-slate-400">
               This student has not uploaded any files, text entry, or link for this assignment yet. You can assign a 0 score or leave a note on the right panel.
+            </p>
+          </div>
+          <div class="flex flex-col items-center gap-2">
+            <button
+              type="button"
+              data-testid="fetch-student-submission-btn"
+              class="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3.5 py-2 text-xs font-semibold text-amber-300 transition-colors hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+              :disabled="!canFetchCanvas || fetchingCanvasSubmission"
+              :title="
+                canFetchCanvas
+                  ? 'Check Mango Canvas for a newly uploaded or late submission'
+                  : 'Available only for assignments pulled from Mango Canvas.'
+              "
+              @click="emit('fetch-student-submission')"
+            >
+              <Loader2 v-if="fetchingCanvasSubmission" class="h-3.5 w-3.5 animate-spin" />
+              <RefreshCw v-else class="h-3.5 w-3.5" />
+              {{ fetchingCanvasSubmission ? 'Fetching from Mango...' : 'Fetch Student Submission' }}
+            </button>
+            <p
+              v-if="fetchCanvasNotice"
+              data-testid="fetch-canvas-notice"
+              class="max-w-md rounded-md px-2.5 py-1 text-xs font-medium"
+              :class="{
+                'bg-emerald-500/15 text-emerald-300': fetchCanvasNotice.kind === 'found',
+                'bg-amber-500/15 text-amber-300': fetchCanvasNotice.kind === 'not-found' || fetchCanvasNotice.kind === 'warning',
+                'bg-rose-500/15 text-rose-300': fetchCanvasNotice.kind === 'error',
+              }"
+            >
+              {{ fetchCanvasNotice.text }}
             </p>
           </div>
         </div>

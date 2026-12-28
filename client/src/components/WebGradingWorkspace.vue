@@ -38,6 +38,7 @@ import {
 import {
   fetchPreviewStatus,
   fetchStorageUsage,
+  fetchStudentCanvasSubmission,
   fetchWebFileContent,
   fetchWebFiles,
   fetchWebReadme,
@@ -96,6 +97,18 @@ const purging = ref(false);
 const actionError = ref('');
 const actionMessage = ref('');
 const previewErrorLogs = ref('');
+const fetchingCanvasSub = ref(false);
+const fetchCanvasNotice = ref<{
+  kind: 'found' | 'not-found' | 'warning' | 'error';
+  text: string;
+} | null>(null);
+
+const isCanvasLinked = computed(() =>
+  Boolean(
+    (props.assignment.canvasCourseId && props.assignment.canvasAssignmentId) ||
+      props.assignment.canvasAssignmentUrl
+  )
+);
 
 // Per-student dynamic inspection state
 const runningScripts = ref(false);
@@ -385,6 +398,56 @@ const isPreviewActiveForCurrent = computed(
     activePreview.value.studentId === currentStudent.value?.studentId
 );
 
+const isCurrentStudentMissing = computed(() => {
+  const s = currentStudent.value;
+  if (!s) return false;
+  return s.status === 'MISSING' || !s.webEval?.repoUrl;
+});
+
+async function handleFetchStudentSubmission() {
+  const student = currentStudent.value;
+  if (!student || !isCanvasLinked.value || fetchingCanvasSub.value) return;
+  fetchingCanvasSub.value = true;
+  fetchCanvasNotice.value = null;
+  try {
+    const res = await fetchStudentCanvasSubmission(
+      props.assignment.id,
+      student.studentId
+    );
+    if (!res.found || !res.student) {
+      fetchCanvasNotice.value = {
+        kind: 'not-found',
+        text: 'Not found — student has not submitted on Mango Canvas yet.',
+      };
+      return;
+    }
+    emit('student-updated', res.student);
+    if (res.missingRepoUrl) {
+      fetchCanvasNotice.value = {
+        kind: 'warning',
+        text:
+          res.message ||
+          'Submission found on Mango, but no GitHub repository URL was detected.',
+      };
+    } else {
+      fetchCanvasNotice.value = {
+        kind: 'found',
+        text: res.student.isCanvasLate
+          ? 'Late submission fetched from Mango Canvas.'
+          : 'Submission fetched from Mango Canvas.',
+      };
+      await loadStudentArtifacts(res.student);
+    }
+  } catch (err) {
+    fetchCanvasNotice.value = {
+      kind: 'error',
+      text: (err as Error).message,
+    };
+  } finally {
+    fetchingCanvasSub.value = false;
+  }
+}
+
 const aiKeywordsFound = computed(() => {
   const text = readmeContent.value;
   if (!text) return [];
@@ -667,6 +730,7 @@ watch(
     actionError.value = '';
     actionMessage.value = '';
     previewErrorLogs.value = '';
+    fetchCanvasNotice.value = null;
     if (!student) return;
 
     const scores: Record<string, number | null> = {};
@@ -1195,6 +1259,24 @@ onBeforeUnmount(() => {
               GitHub
               <ExternalLink class="h-3 w-3" />
             </a>
+
+            <button
+              v-if="isCurrentStudentMissing"
+              type="button"
+              data-testid="fetch-student-submission-btn"
+              class="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-xs font-semibold text-amber-300 hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+              :disabled="!isCanvasLinked || fetchingCanvasSub"
+              :title="
+                isCanvasLinked
+                  ? 'Check Mango Canvas for a newly uploaded or late submission'
+                  : 'Available only for assignments pulled from Mango Canvas.'
+              "
+              @click="handleFetchStudentSubmission"
+            >
+              <Loader2 v-if="fetchingCanvasSub" class="h-3.5 w-3.5 animate-spin" />
+              <RefreshCw v-else class="h-3.5 w-3.5" />
+              {{ fetchingCanvasSub ? 'Fetching from Mango...' : 'Fetch Student Submission' }}
+            </button>
           </div>
 
           <div class="flex items-center gap-2">
@@ -1237,9 +1319,21 @@ onBeforeUnmount(() => {
         </div>
 
         <div
-          v-if="actionError || actionMessage || currentStudent.webEval?.cloneError"
+          v-if="actionError || actionMessage || fetchCanvasNotice || currentStudent.webEval?.cloneError"
           class="space-y-1 border-b border-slate-800 px-4 py-1.5 text-xs empty:hidden"
         >
+          <div
+            v-if="fetchCanvasNotice"
+            data-testid="fetch-canvas-notice"
+            class="font-medium"
+            :class="{
+              'text-emerald-300': fetchCanvasNotice.kind === 'found',
+              'text-amber-300': fetchCanvasNotice.kind === 'not-found' || fetchCanvasNotice.kind === 'warning',
+              'text-rose-300': fetchCanvasNotice.kind === 'error',
+            }"
+          >
+            {{ fetchCanvasNotice.text }}
+          </div>
           <div v-if="currentStudent.webEval?.cloneError" class="flex items-center gap-1.5 text-rose-300">
             <AlertCircle class="h-3.5 w-3.5 shrink-0" />
             Git clone/pull error: {{ currentStudent.webEval.cloneError }}
