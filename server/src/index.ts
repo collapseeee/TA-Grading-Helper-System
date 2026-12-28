@@ -4,14 +4,19 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import multer from 'multer';
-import { pullCanvasAssignmentSubmissions } from './canvasPuller.js';
+import {
+  ingestSingleCanvasSubmissionFiles,
+  pullCanvasAssignmentSubmissions,
+} from './canvasPuller.js';
 import {
   CanvasSyncError,
+  extractCanvasGradeSnapshot,
   fetchCanvasAssignmentDetail,
   fetchCanvasAssignments,
   fetchCanvasCourseName,
   fetchCanvasCourses,
   fetchCanvasSubmissions,
+  fetchSingleCanvasSubmission,
   matchAndApplyCanvasSubmissions,
   parseCanvasAssignmentUrl,
   parseCanvasBaseUrl,
@@ -49,6 +54,7 @@ import {
   mutateGrades,
   readAssignment,
   readCanvasCredentials,
+  readCourseRepos,
   readWorkspaceIndex,
   sortStudents,
   updateCanvasBaseUrl,
@@ -67,6 +73,12 @@ import type {
   StudentSubmission,
   SubmissionStatus,
 } from './types.js';
+import { detectLabSubfolder } from './web/folderDetector.js';
+import { inspectStudentGitAndReadme } from './web/gitInspector.js';
+import {
+  buildCanvasWebSubmissionsPreview,
+  syncCourseReposBatch,
+} from './web/repoIngestor.js';
 import { createWebRouter } from './web/routes.js';
 import { cleanupStudentNodeModules } from './web/storageManager.js';
 import { registerPreviewShutdownHooks } from './web/webRunner.js';
@@ -869,6 +881,300 @@ app.post('/api/assignments/:id/sync-canvas', async (req: Request, res: Response)
     res.status(500).json({ error: 'Failed to sync submissions from Mango Canvas.' });
   }
 });
+
+// Single-student late submission fetch (local POST; outbound Mango Canvas calls are strictly GET-only)
+app.post(
+  '/api/assignments/:assignmentId/students/:studentId/fetch-canvas-submission',
+  async (req: Request, res: Response) => {
+    try {
+      const assignmentId = String(req.params.assignmentId || '').trim();
+      const studentId = String(req.params.studentId || '').trim();
+      if (!assignmentId || !studentId) {
+        res.status(400).json({ error: 'assignmentId and studentId are required.' });
+        return;
+      }
+
+      const assignment = await readAssignment(assignmentId);
+      if (!assignment) {
+        res.status(404).json({ error: 'Assignment not found.' });
+        return;
+      }
+
+      let canvasCourseId = assignment.canvasCourseId?.trim() || '';
+      let canvasAssignmentId = assignment.canvasAssignmentId?.trim() || '';
+      let baseUrl = '';
+
+      if (assignment.canvasAssignmentUrl) {
+        try {
+          const parsedUrl = parseCanvasAssignmentUrl(assignment.canvasAssignmentUrl);
+          baseUrl = parsedUrl.baseUrl;
+          canvasCourseId = canvasCourseId || parsedUrl.courseId;
+          canvasAssignmentId = canvasAssignmentId || parsedUrl.canvasAssignmentId;
+        } catch {
+          // Handled by linkage check below
+        }
+      }
+
+      if (!canvasCourseId || !canvasAssignmentId) {
+        res.status(400).json({
+          error:
+            'This assignment is not linked to Mango Canvas. Fetch Student Submission is available only for assignments pulled from Mango Canvas.',
+        });
+        return;
+      }
+
+      const creds = await readCanvasCredentials();
+      const apiToken = creds?.apiToken?.trim() || '';
+      if (!apiToken) {
+        res.status(400).json({
+          error:
+            'Mango Canvas credentials are not configured. Save your access token in Canvas settings first.',
+        });
+        return;
+      }
+
+      const rawBaseUrl = baseUrl || creds?.canvasBaseUrl?.trim() || '';
+      if (!rawBaseUrl) {
+        res.status(400).json({
+          error: 'Mango Canvas base URL is not configured.',
+        });
+        return;
+      }
+      const resolvedBaseUrl = parseCanvasBaseUrl(rawBaseUrl);
+
+      const gradesSnapshot = await loadAndEnforceGrades(assignmentId);
+      const existingStudent = gradesSnapshot[studentId];
+      if (!existingStudent) {
+        res.status(404).json({ error: `Student "${studentId}" not found in this assignment.` });
+        return;
+      }
+
+      const fetchOutcome = await fetchSingleCanvasSubmission({
+        baseUrl: resolvedBaseUrl,
+        apiToken,
+        courseId: canvasCourseId,
+        assignmentId: canvasAssignmentId,
+        canvasUserId: existingStudent.canvasUserId,
+        studentId,
+      });
+
+      if (!fetchOutcome.found) {
+        res.json({
+          found: false,
+          status: 'NOT_FOUND',
+          message: 'Submission not found on Mango Canvas.',
+        });
+        return;
+      }
+
+      const remote = fetchOutcome.submission;
+      const nowIso = new Date().toISOString();
+
+      // Web Dev (web-repo) mode
+      if (assignment.runnerType === 'web-repo' && assignment.webConfig) {
+        const webConfig = assignment.webConfig;
+        const allowLocalRepoUrl =
+          req.body?.allowLocalRepoUrl === true || req.body?.allowLocalRepoUrl === 'true';
+        const existingCourseRepos = await readCourseRepos(webConfig.courseId);
+        const preview = await buildCanvasWebSubmissionsPreview({
+          submissions: [remote],
+          existingCourseRepos,
+          labKeyword: webConfig.labKeyword,
+          baseUrl: resolvedBaseUrl,
+          apiToken,
+          allowLocalRepoUrl,
+        });
+        const previewItem = preview.students[0];
+
+        const parsedSubTs = remote.submitted_at ? Date.parse(remote.submitted_at) : NaN;
+        const submittedAt = Number.isFinite(parsedSubTs)
+          ? new Date(parsedSubTs).toISOString()
+          : null;
+        const dueMs = Date.parse(assignment.dueDate);
+        const isCanvasLate =
+          Boolean(remote.late) ||
+          (Number.isFinite(dueMs) && Number.isFinite(parsedSubTs) && parsedSubTs > dueMs);
+        const secondsLate =
+          typeof remote.seconds_late === 'number' && Number.isFinite(remote.seconds_late)
+            ? remote.seconds_late
+            : Number.isFinite(dueMs) && Number.isFinite(parsedSubTs) && parsedSubTs > dueMs
+            ? Math.floor((parsedSubTs - dueMs) / 1000)
+            : null;
+        const latePenaltyTier = resolveLatePenaltyTier(
+          {
+            isCanvasLate,
+            submittedAt,
+            secondsLate,
+            latePenaltyTier: existingStudent.latePenaltyTier ?? 'NONE',
+            latePenaltyManual: existingStudent.latePenaltyManual,
+          },
+          assignment.dueDate
+        );
+        const canvasGrade = extractCanvasGradeSnapshot(remote, nowIso);
+        const resolvedCanvasUserId = String(
+          remote.user?.id ?? remote.user_id ?? existingStudent.canvasUserId ?? ''
+        );
+
+        const chosenCand = previewItem?.selectedRepoUrl
+          ? previewItem.candidateRepoUrls.find(
+              (c) => c.repoUrl.toLowerCase() === previewItem.selectedRepoUrl!.toLowerCase()
+            ) ?? null
+          : null;
+
+        if (!chosenCand) {
+          const savedMissing = await mutateGrades<StudentSubmission>(assignmentId, (grades) => {
+            const current = grades[studentId];
+            if (!current) return { result: existingStudent, save: false };
+            current.canvasUserId = resolvedCanvasUserId || current.canvasUserId;
+            current.submittedAt = submittedAt;
+            current.submittedAtSource = 'canvas_api';
+            current.isCanvasLate = isCanvasLate;
+            current.secondsLate = secondsLate;
+            current.latePenaltyTier = latePenaltyTier;
+            current.canvasGrade = canvasGrade;
+            current.comment = syncLateCommentNote(current.comment ?? '', latePenaltyTier);
+            current.updatedAt = nowIso;
+            return { result: current, save: true };
+          });
+          res.json({
+            found: true,
+            missingRepoUrl: true,
+            student: savedMissing,
+            message: 'Submission found on Mango, but no GitHub repository URL was detected.',
+          });
+          return;
+        }
+
+        const syncedMap = await syncCourseReposBatch(webConfig.courseId, [
+          {
+            studentId,
+            studentName: existingStudent.studentName,
+            repoUrl: chosenCand.repoUrl,
+            cloneUrl: chosenCand.cloneUrl,
+            branchHint: chosenCand.branchHint,
+            subfolderHint: chosenCand.subfolderHint,
+            isCanvasLate,
+            ...(submittedAt ? { canvasSubmittedAt: submittedAt } : {}),
+          },
+        ]);
+        const synced = syncedMap.get(studentId);
+        const repoPath = getCourseStudentRepoDir(webConfig.courseId, studentId);
+
+        let selectedSubfolder: string | null = '.';
+        let candidateSubfolders: string[] = ['.'];
+        let gitMetrics = null;
+        let readmePath: string | null = null;
+        let readmeHasImages = false;
+        let nodeModulesInstalled = false;
+
+        if (synced && !synced.error) {
+          const detected = await detectLabSubfolder(repoPath, {
+            labKeyword: webConfig.labKeyword,
+            urlHint: chosenCand.subfolderHint,
+            labStartDate: webConfig.labStartDate,
+            lateDeadline: webConfig.lateDeadline,
+          });
+          selectedSubfolder = detected.selectedSubfolder;
+          candidateSubfolders = detected.candidateSubfolders;
+          const inspected = await inspectStudentGitAndReadme(repoPath, selectedSubfolder, {
+            labStartDate: webConfig.labStartDate,
+            dueDate: webConfig.dueDate,
+            lateDeadline: webConfig.lateDeadline,
+            minCommits: webConfig.minCommits,
+          });
+          gitMetrics = inspected.gitMetrics;
+          readmePath = inspected.readmePath;
+          readmeHasImages = inspected.readmeHasImages;
+          try {
+            const subDir =
+              selectedSubfolder && selectedSubfolder !== '.'
+                ? path.join(repoPath, selectedSubfolder)
+                : repoPath;
+            await fs.access(path.join(subDir, 'node_modules'));
+            nodeModulesInstalled = true;
+          } catch {
+            nodeModulesInstalled = false;
+          }
+        }
+
+        const updatedWeb = await mutateGrades<StudentSubmission>(assignmentId, (grades) => {
+          const current = grades[studentId];
+          if (!current) return { result: existingStudent, save: false };
+          const prevWeb = current.webEval;
+          const rubricScores: Record<string, number | null> = prevWeb?.rubricScores
+            ? { ...prevWeb.rubricScores }
+            : {};
+          for (const crit of webConfig.rubric) {
+            if (!(crit.id in rubricScores)) rubricScores[crit.id] = null;
+          }
+          current.canvasUserId = resolvedCanvasUserId || current.canvasUserId;
+          current.submittedAt = submittedAt;
+          current.submittedAtSource = 'canvas_api';
+          current.isCanvasLate = isCanvasLate;
+          current.secondsLate = secondsLate;
+          current.latePenaltyTier = latePenaltyTier;
+          current.canvasGrade = canvasGrade;
+          current.status = current.status === 'REVIEWED' ? 'REVIEWED' : 'PENDING';
+          current.comment = syncLateCommentNote(current.comment ?? '', latePenaltyTier);
+          current.webEval = {
+            repoUrl: chosenCand.repoUrl,
+            canvasSubmittedAt: submittedAt ?? undefined,
+            selectedSubfolder,
+            candidateSubfolders,
+            nodeModulesInstalled,
+            scriptResults: prevWeb?.scriptResults ?? [],
+            gitMetrics,
+            readmePath,
+            readmeHasImages,
+            rubricScores,
+            explanationStatus: prevWeb?.explanationStatus ?? 'PENDING',
+            excelChecked: prevWeb?.excelChecked ?? false,
+            canvasSubmitted: prevWeb?.canvasSubmitted ?? false,
+            cloneError: synced?.error ?? null,
+            urlSubfolderHint: chosenCand.subfolderHint,
+          };
+          current.updatedAt = nowIso;
+          return { result: current, save: true };
+        });
+
+        res.json({ found: true, student: updatedWeb });
+        return;
+      }
+
+      // Coding (Java CLI) or Written mode
+      const assignmentType = assignment.assignmentType ?? 'coding';
+      const { student: ingestedStudent } = await ingestSingleCanvasSubmissionFiles({
+        assignmentId,
+        studentId,
+        existingStudent,
+        remote,
+        baseUrl: resolvedBaseUrl,
+        courseId: canvasCourseId,
+        canvasAssignmentId,
+        apiToken,
+        assignmentType,
+        dueDate: assignment.dueDate,
+      });
+
+      if (assignmentType === 'coding') {
+        await compileAndEvaluateStudent(assignmentId, ingestedStudent, assignment);
+      }
+
+      const savedStudent = await mutateGrades<StudentSubmission>(assignmentId, (grades) => {
+        grades[studentId] = ingestedStudent;
+        return { result: ingestedStudent, save: true };
+      });
+
+      res.json({ found: true, student: savedStudent });
+    } catch (err) {
+      if (err instanceof CanvasSyncError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: (err as Error).message });
+    }
+  }
+);
 
 app.post(
   '/api/setup',

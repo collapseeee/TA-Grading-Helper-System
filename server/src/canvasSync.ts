@@ -9,6 +9,7 @@ import type {
   AssignmentConfig,
   CanvasAssignmentSummary,
   CanvasCourseSummary,
+  CanvasGradeSnapshot,
   CanvasSyncSummary,
   GradesDatabase,
   StudentSubmission,
@@ -65,6 +66,10 @@ export interface CanvasRemoteSubmission {
   late?: boolean;
   seconds_late?: number | null;
   workflow_state?: string;
+  score?: number | null;
+  grade?: string | null;
+  grade_matches_current_submission?: boolean | null;
+  graded_at?: string | null;
   user?: CanvasRemoteUser | null;
   group?: CanvasRemoteGroup | null;
   attachments?: CanvasRemoteAttachment[];
@@ -426,6 +431,125 @@ export async function fetchCanvasSubmissions(params: {
   }
 
   return results;
+}
+
+export function extractCanvasGradeSnapshot(
+  remote: CanvasRemoteSubmission,
+  syncedAt = new Date().toISOString()
+): CanvasGradeSnapshot {
+  const score =
+    typeof remote.score === 'number' && Number.isFinite(remote.score)
+      ? remote.score
+      : null;
+  const grade =
+    typeof remote.grade === 'string' && remote.grade.trim()
+      ? remote.grade.trim()
+      : null;
+  const comments = Array.isArray(remote.submission_comments)
+    ? remote.submission_comments
+        .map((c) => (typeof c?.comment === 'string' ? c.comment.trim() : ''))
+        .filter(Boolean)
+    : [];
+  return {
+    score,
+    grade,
+    gradeMatchesCurrentSubmission: Boolean(remote.grade_matches_current_submission),
+    comments,
+    syncedAt,
+  };
+}
+
+export function isCanvasSubmissionEmpty(remote: CanvasRemoteSubmission): boolean {
+  const hasAttachments = Array.isArray(remote.attachments) && remote.attachments.length > 0;
+  const hasUrl = typeof remote.url === 'string' && remote.url.trim().length > 0;
+  const hasBody = typeof remote.body === 'string' && remote.body.trim().length > 0;
+  const hasSubmittedAt =
+    typeof remote.submitted_at === 'string' && remote.submitted_at.trim().length > 0;
+
+  if (hasAttachments || hasUrl || hasBody) {
+    return false;
+  }
+  if (remote.workflow_state === 'unsubmitted' && !hasSubmittedAt) {
+    return true;
+  }
+  return !hasSubmittedAt;
+}
+
+export async function fetchSingleCanvasSubmission(params: {
+  baseUrl: string;
+  apiToken: string;
+  courseId: string;
+  assignmentId: string;
+  canvasUserId?: string | null;
+  studentId: string;
+  fetchImpl?: typeof fetch;
+}): Promise<{ found: true; submission: CanvasRemoteSubmission } | { found: false }> {
+  const token = params.apiToken.trim();
+  if (!token) {
+    throw new CanvasSyncError('Canvas personal access token is required.', 400);
+  }
+
+  const fetchFn = params.fetchImpl ?? fetch;
+  const expectedOrigin = parseCanvasBaseUrl(params.baseUrl);
+  const directUserId = (params.canvasUserId ?? '').trim();
+
+  if (directUserId) {
+    const url =
+      `${expectedOrigin}/api/v1/courses/${encodeURIComponent(params.courseId)}` +
+      `/assignments/${encodeURIComponent(params.assignmentId)}` +
+      `/submissions/${encodeURIComponent(directUserId)}` +
+      `?include[]=user&include[]=group&include[]=submission_comments`;
+
+    try {
+      const { data } = await fetchSameOriginJson(url, expectedOrigin, token, fetchFn);
+      if (!data || typeof data !== 'object' || Array.isArray(data) || !('user_id' in data)) {
+        return { found: false };
+      }
+      const sub = data as CanvasRemoteSubmission;
+      if (isCanvasSubmissionEmpty(sub)) {
+        return { found: false };
+      }
+      return { found: true, submission: sub };
+    } catch (err) {
+      if (err instanceof CanvasSyncError && err.statusCode === 404) {
+        return { found: false };
+      }
+      throw err;
+    }
+  }
+
+  // Fallback when canvasUserId is absent locally: fetch paginated list via canvasGet and match by SIS / 9-digit prefix / user id
+  let submissions: CanvasRemoteSubmission[];
+  try {
+    submissions = await fetchCanvasSubmissions({
+      baseUrl: expectedOrigin,
+      courseId: params.courseId,
+      canvasAssignmentId: params.assignmentId,
+      apiToken: token,
+      fetchImpl: fetchFn,
+    });
+  } catch (err) {
+    if (err instanceof CanvasSyncError && err.statusCode === 404) {
+      return { found: false };
+    }
+    throw err;
+  }
+
+  const targetId = params.studentId.trim();
+  const matched = submissions.find((sub) => {
+    const sisId = (sub.user?.sis_user_id ?? '').trim();
+    if (sisId && sisId === targetId) return true;
+    const rawName = (sub.user?.name ?? '').trim();
+    const prefix = rawName.match(/^(\d{9})\b/)?.[1];
+    if (prefix && prefix === targetId) return true;
+    if (String(sub.user?.id ?? sub.user_id) === targetId) return true;
+    return false;
+  });
+
+  if (!matched || isCanvasSubmissionEmpty(matched)) {
+    return { found: false };
+  }
+  return { found: true, submission: matched };
 }
 
 const TEACHING_ROLES = new Set([

@@ -5,6 +5,7 @@ import WebGradingWorkspace from '../WebGradingWorkspace.vue';
 
 const mockApi = vi.hoisted(() => ({
   fetchPreviewStatus: vi.fn().mockResolvedValue({ preview: null }),
+  fetchStudentCanvasSubmission: vi.fn(),
   fetchStorageUsage: vi.fn().mockResolvedValue({
     totalBytes: 2048,
     reposSourceBytes: 1024,

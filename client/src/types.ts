@@ -169,6 +169,22 @@ export interface ExecutionResult {
   executedAt: string;
 }
 
+export interface CanvasGradeSnapshot {
+  score: number | null;
+  grade: string | null;
+  gradeMatchesCurrentSubmission: boolean;
+  comments: string[];
+  syncedAt: string;
+}
+
+export interface FetchStudentCanvasSubmissionResponse {
+  found: boolean;
+  status?: 'NOT_FOUND';
+  message?: string;
+  missingRepoUrl?: boolean;
+  student?: StudentSubmission;
+}
+
 export interface StudentSubmission {
   studentId: string;
   studentName: string;
@@ -198,6 +214,7 @@ export interface StudentSubmission {
   execution: ExecutionResult | null;
   resubmissionDeadline: string | null;
   webEval?: WebStudentEvaluation;
+  canvasGrade?: CanvasGradeSnapshot | null;
   score: number | null;
   comment: string;
   canvasSubmitted: boolean;

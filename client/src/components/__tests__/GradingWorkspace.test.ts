@@ -5,6 +5,7 @@ import { formatDateTime24 } from '../../utils/deadline';
 import GradingWorkspace from '../GradingWorkspace.vue';
 
 const mockApi = vi.hoisted(() => ({
+  fetchStudentCanvasSubmission: vi.fn(),
   fetchStudentSource: vi.fn(),
   saveStudentSource: vi.fn(),
   renameStudentFile: vi.fn(),
@@ -964,5 +965,90 @@ describe('GradingWorkspace per-student display and save isolation', () => {
     expect(btn.text()).toBe('Copy All Code');
 
     vi.useRealTimers();
+  });
+
+  it('renders Fetch Student Submission on MISSING students, handles NOT_FOUND & found, and disables when not Canvas-linked', async () => {
+    const missingStudent = makeStudent({
+      studentId: '692115099',
+      studentName: 'Missing Learner',
+      status: 'MISSING',
+      javaFiles: [],
+      imageFiles: [],
+      execution: null,
+      submittedAt: null,
+    });
+
+    // 1) Non-Canvas assignment -> button disabled with tooltip
+    const nonCanvasWrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: ASSIGNMENT,
+        students: [missingStudent],
+        selectedStudentId: '692115099',
+      },
+    });
+    await flushPromises();
+    const disabledBtn = nonCanvasWrapper.get('[data-testid="fetch-student-submission-btn"]');
+    expect(disabledBtn.attributes('disabled')).toBeDefined();
+    expect(disabledBtn.attributes('title')).toBe(
+      'Available only for assignments pulled from Mango Canvas.'
+    );
+
+    // 2) Canvas-linked assignment -> click -> NOT_FOUND -> click again -> found & emits student-updated
+    const canvasAssignment: AssignmentConfig = {
+      ...ASSIGNMENT,
+      canvasCourseId: '321',
+      canvasAssignmentId: '654',
+      canvasAssignmentUrl: 'https://mango-cmu.instructure.com/courses/321/assignments/654',
+    };
+    const fetchedLateStudent = makeStudent({
+      studentId: '692115099',
+      studentName: 'Missing Learner',
+      status: 'CORRECT',
+      isCanvasLate: true,
+      latePenaltyTier: 'WEEK_1',
+      score: 7.5,
+      javaFiles: ['Main.java'],
+      submittedAt: '2026-12-12T10:00:00.000Z',
+      submittedAtSource: 'canvas_api',
+    });
+
+    mockApi.fetchStudentCanvasSubmission
+      .mockResolvedValueOnce({
+        found: false,
+        status: 'NOT_FOUND',
+        message: 'Submission not found on Mango Canvas.',
+      })
+      .mockResolvedValueOnce({
+        found: true,
+        student: fetchedLateStudent,
+      });
+    mockApi.fetchStudentSource.mockResolvedValue({ file: 'Main.java', content: 'class Main {}' });
+
+    const wrapper = mount(GradingWorkspace, {
+      props: {
+        assignment: canvasAssignment,
+        students: [missingStudent],
+        selectedStudentId: '692115099',
+      },
+    });
+    await flushPromises();
+
+    const btn = wrapper.get('[data-testid="fetch-student-submission-btn"]');
+    expect(btn.attributes('disabled')).toBeUndefined();
+
+    // First click -> Not found
+    await btn.trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-testid="fetch-canvas-notice"]').text()).toContain(
+      'Not found — student has not submitted on Mango Canvas yet.'
+    );
+
+    // Second click -> Found late submission
+    await btn.trigger('click');
+    await flushPromises();
+    expect(wrapper.emitted('student-updated')?.[0]?.[0]).toEqual(fetchedLateStudent);
+    expect(wrapper.get('[data-testid="fetch-canvas-notice"]').text()).toContain(
+      'Late submission fetched from Mango Canvas.'
+    );
   });
 });

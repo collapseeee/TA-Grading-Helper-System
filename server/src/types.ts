@@ -169,6 +169,14 @@ export interface ExecutionResult {
   executedAt: string;
 }
 
+export interface CanvasGradeSnapshot {
+  score: number | null;
+  grade: string | null;
+  gradeMatchesCurrentSubmission: boolean;
+  comments: string[];
+  syncedAt: string;
+}
+
 export interface StudentSubmission {
   studentId: string;
   studentName: string;
@@ -198,6 +206,7 @@ export interface StudentSubmission {
   execution: ExecutionResult | null;
   resubmissionDeadline: string | null; // ISO timestamp set when status === 'FIXING'
   webEval?: WebStudentEvaluation;
+  canvasGrade?: CanvasGradeSnapshot | null;
   score: number | null;
   comment: string;
   canvasSubmitted: boolean;         // True once TA manually enters score/comment in Mango Canvas
